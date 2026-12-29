@@ -8,3 +8,5 @@ __pycache__/
 *.log
 
 .wrangler/
+*.egg-info/
+dist_pypi/
