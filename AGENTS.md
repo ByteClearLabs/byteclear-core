@@ -8,6 +8,9 @@ Instructions for coding agents working in this repository or integrating the Byt
 - Live activity (`agent/bc_live.py`, `http://127.0.0.1:8765`), OS/browser side-channel capture (`agent/bc_agent.py`, `agent/bc_cdp.py`) and the SHA-256 hash-chained ledger come from the standalone **ByteClear Ledger** client (`byteclear.py`). Visualizing what an agent does requires no SDK integration at all.
 - Production reconciliation engine, evidence cloud and compliance components are closed-source and intentionally absent from this repo. Do not attempt to implement or reference closed-source modules (`bc_reconcile`) as dependencies.
 
+## Install
+- `pip install byteclear-sdk` (v0.1.0, MIT, zero dependencies) or copy `sdk/python/byteclear_sdk.py` directly.
+
 ## Conventions
 - Protocol v0.1 schema: `protocol/action-event-v0.1.schema.json`. `source` and `confidence` are strictly bound; never emit `observer.*` from SDK code.
 - Signature covers canonical `v|id|ts|source|confidence|type|subject|detail` with `HMAC_SHA256(signing_key, ...)`. Never change canonicalization in a backwards-incompatible way.
