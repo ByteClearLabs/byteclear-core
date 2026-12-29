@@ -1,0 +1,47 @@
+# ByteClear Open
+
+> See what your AI agents actually do. Independent, local-first action ledger for AI agents. MIT open core.
+
+## What this repository contains
+- Open action event protocol v0.1 (`protocol/action-event-v0.1.schema.json`, `protocol/README.md`)
+- Python SDK v0.1 (`sdk/python/byteclear_sdk.py`) — HMAC-SHA256 signed self-reports, zero dependencies
+- Ledger client (`byteclear.py`, `agent/bc_agent.py`, `agent/bc_cdp.py`, `agent/bc_live.py`) — Windows OS/browser side-channel capture, SHA-256 hash-chained SQLite ledger, rules timeline, local live view at 127.0.0.1:8765
+- Runnable example (`examples/quickstart.py`) — emit receipts, verify signatures, reject tampering
+- Windows installer (`installer/`) and `BC` icon wordmark assets (`assets/`)
+
+## Important boundary
+The SDK emits signed self-reports (`source="sdk"`, `confidence="self-reported"`). It does NOT add visualization to an agent and does NOT capture OS/browser activity. Live activity and the hash-chained ledger come from the standalone Ledger client — no SDK integration required. Production reconciliation engine, evidence cloud and compliance components are closed-source and not in this repository.
+
+## Quick start
+```bash
+python examples/quickstart.py
+cp sdk/python/byteclear_sdk.py your_project/
+python byteclear.py serve        # starts local live view http://127.0.0.1:8765
+python byteclear.py timeline
+python byteclear.py receipt
+python byteclear.py verify
+```
+
+## Open call (5 lines)
+```python
+from byteclear_sdk import ReceiptEmitter, verify
+em = ReceiptEmitter(agent="my-agent", signing_key="shared-secret", out="receipts.jsonl")
+ev = em.emit("browser.navigate", "https://example.com", claimed="opened page")
+assert verify(ev, "shared-secret")
+```
+
+## Protocol invariants
+- `source` in `{sdk, observer.local, observer.app, observer.cdp}`; `confidence` bound to `source` (`sdk` -> `self-reported`, `observer.*` -> `observed`); self-reports must never claim `observer.*`
+- `sig = HMAC_SHA256(signing_key, canonical(v|id|ts|source|confidence|type|subject|detail))`
+- Deviations between self-reports and independent observation are audit flags, never intent judgments
+- Capture layer uses zero LLM; raw evidence stays on your machine
+
+## Canonical links
+- Site: https://byteclear.dev
+- Protocol v0.1: https://byteclear.dev/protocol
+- Runnable example + expected output: https://byteclear.dev/examples
+- Full LLM context: https://byteclear.dev/llms-full.txt
+- Download (Windows x64, v0.1.3): https://byteclear.dev/download/v0.1.3
+- Repository: https://github.com/ByteClearLabs/byteclear-core
+- Contact: hello@byteclear.dev
+- License: MIT
