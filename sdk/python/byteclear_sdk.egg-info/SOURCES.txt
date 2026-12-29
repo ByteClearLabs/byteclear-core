@@ -1,0 +1,9 @@
+LICENSE
+README.md
+pyproject.toml
+sdk/python/byteclear_sdk.egg-info/PKG-INFO
+sdk/python/byteclear_sdk.egg-info/SOURCES.txt
+sdk/python/byteclear_sdk.egg-info/dependency_links.txt
+sdk/python/byteclear_sdk.egg-info/top_level.txt
+sdk/python/byteclear_sdk.py
+sdk/python/byteclear_sdk.egg-info/SOURCES.txt

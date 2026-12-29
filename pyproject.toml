@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "byteclear-sdk"
+version = "0.1.0"
+description = "HMAC-SHA256 signed action receipts for AI agents (open action event protocol v0.1)"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+authors = [{ name = "ByteClearLabs", email = "hello@byteclear.dev" }]
+keywords = ["ai-agent", "agent-audit", "receipts", "hmac", "action-event-protocol", "local-first"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://byteclear.dev"
+Documentation = "https://byteclear.dev/protocol"
+Examples = "https://byteclear.dev/examples"
+Repository = "https://github.com/ByteClearLabs/byteclear-core"
+Issues = "https://github.com/ByteClearLabs/byteclear-core/issues"
+
+[tool.setuptools]
+py-modules = ["byteclear_sdk"]
+package-dir = { "" = "sdk/python" }
