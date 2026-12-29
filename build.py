@@ -1,0 +1,26 @@
+"""ByteClear Ledger 打包脚本（本地 build，输出 dist/byteclear.exe）"""
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+cmd = [
+    sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
+    "--onefile", "--name", "byteclear",
+    "--icon", os.path.join(ROOT, "assets", "byteclear.ico"),
+    "--paths", os.path.join(ROOT, "agent"),
+    "--hidden-import", "bc_agent",
+    "--hidden-import", "bc_cdp",
+    "--hidden-import", "bc_live",
+    "--hidden-import", "win32clipboard",
+    "--hidden-import", "win32file",
+    "--hidden-import", "win32con",
+    "--hidden-import", "wmi",
+    "--hidden-import", "pythoncom",
+    "--hidden-import", "websocket",
+    "--distpath", os.path.join(ROOT, "dist"),
+    "--workpath", os.path.join(ROOT, "build"),
+    "--specpath", os.path.join(ROOT, "build"),
+    os.path.join(ROOT, "byteclear.py"),
+]
+sys.exit(subprocess.call(cmd, cwd=ROOT))

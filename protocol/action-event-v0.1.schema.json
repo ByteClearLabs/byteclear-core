@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://byteclear.dev/protocol/action-event/v0.1.json",
+  "title": "ByteClear Action Event v0.1",
+  "description": "开放动作事件协议——agent 自报回执与旁路实录共用同一最小事实格式。观察者独立于被观察者：自报字段永远带声明来源，不得冒充实录。",
+  "type": "object",
+  "required": ["v", "id", "ts", "source", "confidence", "type", "subject"],
+  "additionalProperties": true,
+  "properties": {
+    "v": { "const": "0.1", "description": "协议版本" },
+    "id": { "type": "string", "description": "事件唯一标识（uuid / 本地 seq+设备哈希）" },
+    "ts": { "type": "string", "format": "date-time", "description": "UTC ISO-8601 时间戳" },
+    "source": { "enum": ["sdk", "observer.local", "observer.app", "observer.cdp"], "description": "事实来源；自报不可写 observer.*" },
+    "confidence": { "enum": ["self-reported", "verifiable", "observed"], "description": "置信级别；与 source 强绑定" },
+    "type": { "type": "string", "examples": ["process.start", "file.change", "clipboard.write", "browser.navigate", "network.request"] },
+    "subject": { "type": "string", "description": "动作主体（可执行名/URL/文件名/剪贴板标识）" },
+    "detail": { "type": "object", "description": "扩展字段；原始证据不出本机时仅放哈希与元数据" },
+    "anchor": { "type": "string", "description": "本地账本 seq 或原始证据 SHA-256，用于逐句回溯" },
+    "sig": { "type": "string", "description": "SDK 签名（HMAC-SHA256 / Ed25519；verifiable 级别必填）" }
+  }
+}

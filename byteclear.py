@@ -1,0 +1,214 @@
+"""ByteClear Ledger 客户端统一入口 v0.1（可装机形态）
+
+源码运行：python byteclear.py status
+装机运行：byteclear.exe status
+本地数据主权：账本/回执/install_id 全在 %LOCALAPPDATA%\\ByteClear（源码模式在 agent/data，便于开发）
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+
+HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
+sys.path.insert(0, os.path.join(HERE, "agent"))
+
+import bc_agent
+import bc_cdp
+import bc_live
+
+try:  # 对账引擎为闭源组件，仅在内部发行版存在；公开版不影响 Ledger 客户端独立运行
+    import bc_reconcile
+except ImportError:
+    bc_reconcile = None
+
+FROZEN = getattr(sys, "frozen", False)
+if FROZEN:
+    DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "ByteClear")
+else:
+    DATA_DIR = bc_agent.DATA_DIR
+bc_agent.DATA_DIR = DATA_DIR
+bc_agent.LEDGER_DB = os.path.join(DATA_DIR, "ledger.db")
+INSTALL_ID_FILE = os.path.join(DATA_DIR, "install_id.json")
+
+
+def install_id():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    if os.path.exists(INSTALL_ID_FILE):
+        with open(INSTALL_ID_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    obj = {"install_id": str(uuid.uuid4()),
+           "created_at": datetime.now(timezone.utc).isoformat(),
+           "client": "byteclear-ledger/0.1",
+           "protocol": "action-event/0.1"}
+    with open(INSTALL_ID_FILE, "w", encoding="utf-8") as f:
+        json.dump(obj, f, indent=2)
+    return obj
+
+
+def status():
+    ident = install_id()
+    con = bc_agent.open_ledger()
+    n, = con.execute("SELECT COUNT(*) FROM events").fetchone()
+    ok, msg = bc_agent.verify_chain(con)
+    receipts = 0
+    rdir = os.path.join(DATA_DIR, "receipts")
+    if os.path.isdir(rdir):
+        receipts = len([f for f in os.listdir(rdir) if f.startswith("receipt-")])
+    print(json.dumps({
+        "install_id": ident["install_id"][:8],
+        "client": ident["client"],
+        "events": n,
+        "receipts_shared": receipts,
+        "chain": "OK" if ok else msg,
+        "data_dir": DATA_DIR,
+    }, ensure_ascii=False, indent=2))
+
+
+GATE_ENDPOINT = "https://byteclear.dev/api/v1/gate"
+
+
+def gate(share=False):
+    """本地可观测的安装与使用指标；--share 为显式 opt-in，仅上传匿名指纹与计数"""
+    import urllib.request
+    ident = install_id()
+    con = bc_agent.open_ledger()
+    by_type = dict(con.execute("SELECT type, COUNT(*) FROM events GROUP BY type"))
+    agents = set()
+    for (d,) in con.execute("SELECT detail FROM events WHERE type='sdk.self_report'"):
+        a = json.loads(d).get("agent")
+        if a:
+            agents.add(a)
+    rdir = os.path.join(DATA_DIR, "receipts")
+    receipts = len([f for f in os.listdir(rdir) if f.startswith("receipt-")]) if os.path.isdir(rdir) else 0
+    ok, msg = bc_agent.verify_chain(con)
+    out = {
+        "install_id": ident["install_id"],
+        "local_installs": 1,
+        "receipts_generated": receipts,
+        "sdk_agents_observed": sorted(agents),
+        "events_by_type": by_type,
+        "chain": "OK" if ok else msg,
+        "gate_12w": {"installs": ">=1000", "shared_receipts": ">=50",
+                     "third_party_sdk_teams": ">=10", "enterprise_inquiries": ">=3 (manual)"},
+    }
+    if share:
+        payload = {
+            "install_fingerprint": hashlib.sha256(ident["install_id"].encode()).hexdigest(),
+            "client": ident["client"],
+            "receipts_generated": receipts,
+            "sdk_agents_observed": sorted(agents),
+            "events_by_type": by_type,
+            "chain": "OK" if ok else "BROKEN",
+        }
+        req = urllib.request.Request(
+            GATE_ENDPOINT, data=json.dumps(payload).encode("utf-8"), method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": ident["client"]})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                out["shared"] = json.loads(resp.read().decode())
+        except Exception as e:
+            out["shared_error"] = str(e)
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+
+
+def serve(port=bc_live.DEFAULT_PORT):
+    """连续守护：本地实时看板 + 每 300 秒重启一次捕获窗口（避免长时 WMI 订阅静默失效）"""
+    print("[serve] ByteClear Ledger 守护启动（原始证据不出本机）", flush=True)
+    bc_live.start(port)
+    threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
+    while True:
+        try:
+            bc_agent.capture(300)
+        except Exception as e:
+            print(f"[serve] 捕获窗口异常：{e}", flush=True)
+        time.sleep(1)
+
+
+def live(port=bc_live.DEFAULT_PORT):
+    """只启动本地实时看板（读现有账本，不启动捕获）"""
+    srv = bc_live.start(port)
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        srv.shutdown()
+
+
+def main():
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    g = sub.add_parser("gate"); g.add_argument("--share", action="store_true",
+        help="显式 opt-in：仅上传匿名 install 指纹与计数到匿名统计端点")
+    s = sub.add_parser("serve"); s.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
+    l = sub.add_parser("live"); l.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
+    c = sub.add_parser("capture"); c.add_argument("--seconds", type=int, default=15)
+    t = sub.add_parser("timeline"); t.add_argument("--n", type=int, default=50)
+    r = sub.add_parser("receipt"); r.add_argument("--out", default=None)
+    sub.add_parser("verify")
+    sub.add_parser("stats")
+    if bc_reconcile is not None:
+        sub.add_parser("reconcile-demo")
+        b = sub.add_parser("browser"); b.add_argument("--seconds", type=int, default=10)
+        b.add_argument("--url", default="https://example.com")
+    bc = sub.add_parser("browser-connect")
+    bc.add_argument("--seconds", type=int, default=15)
+    bc.add_argument("--port", type=int, default=None)
+    bc.add_argument("--url", default=None)
+    bc.add_argument("--ledger", action="store_true", help="把实录写入本地哈希链账本")
+    bc.add_argument("--guide", action="store_true", help="打印本机 Chrome 接入步骤")
+    args = ap.parse_args()
+    if args.cmd == "status":
+        status()
+    elif args.cmd == "gate":
+        gate(args.share)
+    elif args.cmd == "serve":
+        serve(args.port)
+    elif args.cmd == "live":
+        live(args.port)
+    elif args.cmd == "capture":
+        bc_agent.capture(args.seconds)
+    elif args.cmd == "timeline":
+        con = bc_agent.open_ledger()
+        for line in bc_agent.render_timeline(con, args.n):
+            print(line)
+    elif args.cmd == "receipt":
+        con = bc_agent.open_ledger()
+        out = args.out or os.path.join(DATA_DIR, "receipts",
+            "receipt-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S") + ".txt")
+        _, text = bc_agent.make_receipt(con, out)
+        print(text)
+    elif args.cmd == "verify":
+        con = bc_agent.open_ledger()
+        ok, msg = bc_agent.verify_chain(con)
+        print(("OK  " if ok else "FAIL") + " " + msg)
+    elif args.cmd == "stats":
+        con = bc_agent.open_ledger()
+        n, = con.execute("SELECT COUNT(*) FROM events").fetchone()
+        by = dict(con.execute("SELECT type, COUNT(*) FROM events GROUP BY type"))
+        ok, msg = bc_agent.verify_chain(con)
+        print(f"events={n} by_type={by} chain={'OK' if ok else 'BROKEN: ' + msg}")
+    elif args.cmd == "reconcile-demo":
+        bc_reconcile.demo()
+    elif args.cmd == "browser":
+        acts = bc_reconcile.browser_capture(args.seconds, args.url)
+        print(f"[cdp] 捕获 {len(acts)} 条浏览器动作")
+        for a in acts[:20]:
+            print(f"  {a['type']:<9} {a['subject']}")
+    elif args.cmd == "browser-connect":
+        if args.guide:
+            bc_cdp.guide()
+        else:
+            acts = bc_cdp.capture(args.seconds, port=args.port, ledger=args.ledger, url=args.url)
+            print(f"[cdp] 本机 Chrome 实录 {len(acts)} 条")
+            for a in acts[:20]:
+                print(f"  {a['type']:<9} {a['subject']}")
+
+
+if __name__ == "__main__":
+    main()
