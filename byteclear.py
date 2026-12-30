@@ -66,6 +66,7 @@ def status():
         "events": n,
         "receipts_shared": receipts,
         "chain": "OK" if ok else msg,
+        "license_key": "set" if bc_live.load_license_key() else "none",
         "data_dir": DATA_DIR,
     }, ensure_ascii=False, indent=2))
 
@@ -144,7 +145,7 @@ def live(port=bc_live.DEFAULT_PORT):
 
 WELCOME = """
 ============================================================
- ByteClear Ledger v0.1.6
+ ByteClear Ledger v0.1.7
 ============================================================
  Installed to : {dest}
  Local ledger : {ledger}
@@ -155,9 +156,11 @@ WELCOME = """
    byteclear.exe status            install id, events, chain state
    byteclear.exe timeline --n 20   deterministic rules timeline
    byteclear.exe receipt           export a shareable receipt
+   byteclear.exe activate --key KEY  organization license (extended replay/export)
    byteclear.exe gate --share      opt-in anonymous usage metrics
 
- Raw evidence never leaves this machine. Full guide: README.md
+ Replay/export window: 30 minutes free; extended windows are an organization
+ subscription. Raw evidence never leaves this machine. Full guide: README.md
 ============================================================
 """
 
@@ -172,9 +175,12 @@ def welcome():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.6")
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.7")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
+    a = sub.add_parser("activate")
+    a.add_argument("--key", required=True,
+                   help="Organization license key (enables extended replay/export windows)")
     g = sub.add_parser("gate"); g.add_argument("--share", action="store_true",
         help="Explicit opt-in: upload only an anonymous install fingerprint and counts to the anonymous metrics endpoint")
     s = sub.add_parser("serve"); s.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
@@ -200,6 +206,19 @@ def main():
         return
     if args.cmd == "status":
         status()
+    elif args.cmd == "activate":
+        st = bc_live.save_license_key(args.key.strip())
+        if st.get("licensed"):
+            print(f"License activated: plan={st.get('plan')} org={st.get('org') or '-'} "
+                  f"expires={st.get('expires') or '-'}")
+            print("Extended replay/export windows are now enabled (up to 24 h).")
+        else:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            if os.path.exists(bc_live.license_path()):
+                os.remove(bc_live.license_path())
+            print("License NOT valid: " + str(st.get("error") or
+                  "key not recognized or expired"))
+            print("Subscribe at https://byteclear.dev/#org, then retry with your key.")
     elif args.cmd == "gate":
         gate(args.share)
     elif args.cmd == "serve":

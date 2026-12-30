@@ -10,8 +10,9 @@ canvas stage + MediaRecorder). Recording happens entirely in the browser, stays 
 and is never uploaded.
 
 Watchlist: search the platform agent registry (functional categories), add/remove monitored
-agents, click a card to focus playback on one agent. Replay the last hour of ledger history
-(recordable) and export the ledger to CSV/JSON — all local-only.
+agents, click a card to focus playback on one agent. Replay the ledger history (recordable)
+and export to CSV/JSON — the free window is 30 minutes; extended windows are an organization
+subscription feature (license key verified against the licensing endpoint). All local-only.
 """
 import argparse
 import csv
@@ -73,6 +74,77 @@ def save_watchlist(wl):
     with _wl_lock:
         with open(_watchlist_path(), "w", encoding="utf-8") as f:
             json.dump(wl, f, ensure_ascii=False, indent=1)
+
+
+# ---------- Replay/export window licensing ----------
+# Free: 30-minute replay/export window. Extended windows are an organization
+# subscription feature; the license key is verified against the licensing endpoint
+# (KV-issued, revocable) and cached locally for one hour.
+FREE_WINDOW_MIN = 30
+LICENSED_WINDOW_MIN = 1440
+LICENSE_FILE = "license.json"
+LICENSE_ENDPOINT = "https://byteclear.dev/api/v1/license/check"
+_lic_lock = threading.Lock()
+_lic_cache = {"checked_at": 0.0, "state": None}
+
+
+def license_path():
+    return os.path.join(bc_agent.DATA_DIR, LICENSE_FILE)
+
+
+def load_license_key():
+    try:
+        with open(license_path(), encoding="utf-8") as f:
+            return str(json.load(f).get("key") or "")
+    except Exception:
+        return ""
+
+
+def license_state(max_age=3600):
+    """Verify the local license against the licensing endpoint (cached).
+
+    Returns {"licensed": bool, "plan": str, "org": str, "expires": str}.
+    """
+    now = time.time()
+    with _lic_lock:
+        if _lic_cache["state"] is not None and now - _lic_cache["checked_at"] < max_age:
+            return _lic_cache["state"]
+    key = load_license_key()
+    state = {"licensed": False, "plan": "free", "org": "", "expires": ""}
+    if key:
+        try:
+            import urllib.request
+            req = urllib.request.Request(
+                LICENSE_ENDPOINT, data=json.dumps({"key": key}).encode("utf-8"),
+                method="POST", headers={"Content-Type": "application/json",
+                                        "User-Agent": "byteclear-ledger"})
+            with urllib.request.urlopen(req, timeout=6) as resp:
+                d = json.loads(resp.read().decode())
+            if d.get("valid"):
+                state = {"licensed": True, "plan": str(d.get("plan") or "org"),
+                         "org": str(d.get("org") or ""), "expires": str(d.get("expires") or "")}
+        except Exception:
+            state["error"] = "license endpoint unreachable"
+    with _lic_lock:
+        _lic_cache["checked_at"] = now
+        _lic_cache["state"] = state
+    return state
+
+
+def save_license_key(key):
+    """Store the key locally, invalidate the cache and verify it. Returns the state."""
+    with _lic_lock:
+        _lic_cache["state"] = None
+        _lic_cache["checked_at"] = 0.0
+    os.makedirs(bc_agent.DATA_DIR, exist_ok=True)
+    with open(license_path(), "w", encoding="utf-8") as f:
+        json.dump({"key": key, "activated_at": datetime.now(timezone.utc).isoformat()},
+                  f, ensure_ascii=False, indent=1)
+    return license_state(max_age=0)
+
+
+def max_window_min():
+    return LICENSED_WINDOW_MIN if license_state().get("licensed") else FREE_WINDOW_MIN
 
 
 def detect_agents(con, scan=4000, watchlist=None):
@@ -272,13 +344,16 @@ BOARD_HTML = """<!doctype html>
     <div class="chips" id="watch"></div>
   </div>
   <div class="replaybar">
-    <button class="btn" id="btn-replay">&#9654; Replay last hour</button>
+    <button class="btn" id="btn-replay">&#9654; Replay last 30 min</button>
+    <button class="btn" id="btn-replay6" style="display:none">&#9654; Replay 6 h</button>
     <button class="btn" id="btn-live" style="display:none">&#10074;&#10074; Back to live</button>
     <span id="replay-status"></span>
     <span style="margin-left:auto">Export ledger:</span>
-    <button class="btn" id="btn-csv">CSV (1h)</button>
-    <button class="btn" id="btn-json">JSON (1h)</button>
+    <button class="btn" id="btn-csv">CSV (30m)</button>
+    <button class="btn" id="btn-json">JSON (30m)</button>
+    <button class="btn" id="btn-csv6" style="display:none">CSV (6h)</button>
   </div>
+  <p class="hint" id="plan-line" style="margin:0 0 14px; text-align:left"></p>
   <div class="feed" id="feed"><div class="empty">Waiting for local agent activity…</div></div>
   <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
 </main>
@@ -291,7 +366,7 @@ const stats = { total: 0, proc: 0, clip: 0, chain: 'OK' };
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
 /* ---------- Registry search + monitor watchlist (add/remove which agents to play) ---------- */
-let registry = [], watchlist = [], selAgent = null;
+let registry = [], watchlist = [], selAgent = null, licensed = false;
 function pushRow(e) {
   rowsBuf.push(e);
   const row = document.createElement('div'); row.className = 'row';
@@ -358,6 +433,23 @@ document.addEventListener('click', e => {
     registry = d.registry || []; watchlist = d.watchlist || [];
     renderWatch();
   } catch (e) {}
+  try {
+    const l = await (await fetch('/api/license', {cache:'no-store'})).json();
+    licensed = !!l.licensed;
+    const pl = document.getElementById('plan-line');
+    if (licensed) {
+      pl.innerHTML = 'Plan: ' + esc(l.plan) + (l.org ? ' · ' + esc(l.org) : '') +
+        (l.expires ? ' · licensed through ' + esc(l.expires) : '') +
+        ' · extended replay/export windows enabled';
+      btnReplay6.style.display = '';
+      document.getElementById('btn-csv6').style.display = '';
+    } else {
+      pl.innerHTML = 'Replay and export window: ' + (l.free_window_minutes || 30) +
+        ' minutes (free) · extended windows are an organization subscription — ' +
+        '<a href="https://byteclear.dev/#org" style="color:#4da3ff">see plans</a>' +
+        (l.error ? ' · ' + esc(l.error) : '');
+    }
+  } catch (e) {}
 })();
 async function tick() {
   if (frozen) return;
@@ -410,24 +502,32 @@ tick();
 /* ---------- History replay (recordable) + ledger export ---------- */
 let replaying = false;
 const btnReplay = document.getElementById('btn-replay');
+const btnReplay6 = document.getElementById('btn-replay6');
 const btnLive = document.getElementById('btn-live');
 const replayStatus = document.getElementById('replay-status');
-btnReplay.addEventListener('click', async () => {
+async function replayWindow(mins, label) {
   if (replaying) return;
-  let d;
-  try { d = await (await fetch('/api/history?minutes=60&limit=600', {cache:'no-store'})).json(); }
-  catch (e) { replayStatus.textContent = 'History unavailable'; return; }
+  let r = await fetch('/api/history?minutes=' + mins + '&limit=' + (mins > 30 ? 5000 : 600),
+                      {cache:'no-store'});
+  if (r.status === 402) {
+    const d = await r.json().catch(() => ({}));
+    replayStatus.textContent = 'Windows beyond ' + (d.free_window_minutes || 30) +
+      ' minutes require an organization subscription';
+    return;
+  }
+  const d = await r.json();
   const evs = d.events || [];
-  if (!evs.length) { replayStatus.textContent = 'No events in the last hour'; return; }
+  if (!evs.length) { replayStatus.textContent = 'No events in that window'; return; }
   replaying = true; window.__replay = true; frozen = true;
-  btnReplay.style.display = 'none'; btnLive.style.display = '';
+  btnReplay.style.display = 'none'; btnReplay6.style.display = 'none';
+  btnLive.style.display = '';
   feed.innerHTML = ''; rowsBuf.length = 0;
-  replayStatus.textContent = 'Replaying ' + evs.length + ' events · ' +
+  replayStatus.textContent = 'Replaying ' + evs.length + ' events (' + label + ') · ' +
     evs[0].ts.slice(11, 19) + ' → ' + evs[evs.length - 1].ts.slice(11, 19) + ' UTC';
   let i = 0;
   const step = () => {
     if (!replaying) return;
-    const n = Math.min(i + 8, evs.length);
+    const n = Math.min(i + (mins > 30 ? 40 : 8), evs.length);
     for (; i < n; i++) pushRow(evs[i]);
     while (rowsBuf.length > 200) rowsBuf.shift();
     while (feed.children.length > 400) feed.removeChild(feed.firstChild);
@@ -436,18 +536,23 @@ btnReplay.addEventListener('click', async () => {
     else replayStatus.textContent += ' — done · press Record to capture the replay';
   };
   step();
-});
+}
+btnReplay.addEventListener('click', () => replayWindow(30, 'last 30 min'));
+btnReplay6.addEventListener('click', () => replayWindow(360, 'last 6 hours'));
 btnLive.addEventListener('click', () => {
   replaying = false; window.__replay = false; frozen = false;
   btnLive.style.display = 'none'; btnReplay.style.display = '';
+  if (licensed) btnReplay6.style.display = '';
   replayStatus.textContent = '';
   feed.innerHTML = '<div class="empty">Back to live…</div>';
   rowsBuf.length = 0; since = latestSeq;
 });
 document.getElementById('btn-csv').addEventListener('click',
-  () => { window.location.href = '/api/export?format=csv&minutes=60'; });
+  () => { window.location.href = '/api/export?format=csv&minutes=30'; });
 document.getElementById('btn-json').addEventListener('click',
-  () => { window.location.href = '/api/export?format=json&minutes=60'; });
+  () => { window.location.href = '/api/export?format=json&minutes=30'; });
+document.getElementById('btn-csv6').addEventListener('click',
+  () => { window.location.href = '/api/export?format=csv&minutes=360'; });
 
 /* ---------- Recording: deterministic canvas stage -> local .webm (never uploaded) ---------- */
 const cv = document.getElementById('stage');
@@ -638,6 +743,12 @@ class Handler(BaseHTTPRequestHandler):
                 seq_end = int(q["seq_end"][0]) if "seq_end" in q else None
             except ValueError:
                 return self._send(400, '{"error":"bad params"}', "application/json")
+            if minutes is not None and minutes > max_window_min():
+                return self._send(402, json.dumps(
+                    {"error": "extended windows require an organization subscription",
+                     "free_window_minutes": FREE_WINDOW_MIN,
+                     "subscribe": "https://byteclear.dev/#org"},
+                    ensure_ascii=False), "application/json; charset=utf-8")
             con = bc_agent.open_ledger()
             try:
                 rows = query_rows(con, minutes=minutes, seq_start=seq_start,
@@ -647,6 +758,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, json.dumps({"events": render_rows(rows)},
                                               ensure_ascii=False),
                               "application/json; charset=utf-8")
+        if u.path == "/api/license":
+            st = license_state()
+            st.update({"free_window_minutes": FREE_WINDOW_MIN,
+                       "max_window_minutes": LICENSED_WINDOW_MIN})
+            return self._send(200, json.dumps(st, ensure_ascii=False),
+                              "application/json; charset=utf-8")
         if u.path == "/api/export":
             q = parse_qs(u.query)
             fmt = q.get("format", ["csv"])[0].lower()
@@ -655,6 +772,12 @@ class Handler(BaseHTTPRequestHandler):
                 limit = min(5000, max(1, int(q.get("limit", ["1000"])[0])))
             except ValueError:
                 return self._send(400, "bad params", "text/plain; charset=utf-8")
+            if minutes is not None and minutes > max_window_min():
+                return self._send(402, json.dumps(
+                    {"error": "extended export windows require an organization subscription",
+                     "free_window_minutes": FREE_WINDOW_MIN,
+                     "subscribe": "https://byteclear.dev/#org"},
+                    ensure_ascii=False), "application/json; charset=utf-8")
             con = bc_agent.open_ledger()
             try:
                 rows = con.execute(
@@ -702,6 +825,19 @@ class Handler(BaseHTTPRequestHandler):
                 wl = []
             save_watchlist(wl)
             return self._send(200, json.dumps({"watchlist": wl}, ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if u.path == "/api/license":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except Exception:
+                return self._send(400, '{"error":"bad body"}', "application/json")
+            key = str(body.get("key") or "").strip()
+            if not (8 <= len(key) <= 80):
+                return self._send(400, json.dumps({"error": "invalid license key"},
+                                                  ensure_ascii=False),
+                                  "application/json; charset=utf-8")
+            st = save_license_key(key)
+            return self._send(200, json.dumps(st, ensure_ascii=False),
                               "application/json; charset=utf-8")
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
