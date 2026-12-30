@@ -211,7 +211,12 @@ def ensure_installed():
             except Exception:
                 pass  # best effort; the GUI still opens
         if launched_from == target:
-            subprocess.Popen([target], cwd=target_dir, close_fds=True)
+            # DETACHED_PROCESS: the relaunched GUI gets no console window at all
+            # (a fresh console would flash and print() would draw into it behind the
+            # native window). print() is a silent no-op without a console.
+            detached = 0x00000008
+            subprocess.Popen([target], cwd=target_dir, close_fds=True,
+                             creationflags=detached)
             return False
         return True  # continue in place (GUI still opens)
     except Exception:
@@ -239,7 +244,7 @@ def live(port=bc_live.DEFAULT_PORT):
 
 WELCOME = """
 ============================================================
- ByteClear Ledger v0.2.0
+ ByteClear Ledger v0.2.1
 ============================================================
  Installed to : {dest}
  Local ledger : {ledger}
@@ -271,7 +276,7 @@ def welcome():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.2.0")
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.2.1")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
     a = sub.add_parser("activate")

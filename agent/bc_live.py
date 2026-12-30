@@ -314,7 +314,11 @@ BOARD_HTML = """<!doctype html>
 <title>ByteClear · Live Activity</title>
 <style>
   :root { color-scheme: dark; --bg:#0e1420; --card:#161f30; --line:#25334d;
-          --accent:#4da3ff; --text:#e8edf5; --muted:#8fa0b8; --dim:#5a6a82; }
+          --accent:#4da3ff; --text:#e8edf5; --muted:#8fa0b8; --dim:#5a6a82;
+          --rowline:#1c273b; }
+  html[data-theme="light"] { color-scheme: light; --bg:#f5f7fb; --card:#ffffff;
+          --line:#d9e1ee; --accent:#1f6fd6; --text:#1a2433; --muted:#5a6a82;
+          --dim:#8a97ab; --rowline:#e9eef6; }
   * { box-sizing:border-box; }
   body { margin:0; font:16px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
          background:var(--bg); color:var(--text); }
@@ -356,7 +360,7 @@ BOARD_HTML = """<!doctype html>
           border:1px solid var(--line); border-radius:8px; margin-top:4px; max-height:250px;
           overflow:auto; display:none; }
   .sugg div { padding:8px 12px; cursor:pointer; display:flex; gap:8px; align-items:baseline; }
-  .sugg div:hover { background:#1c273b; }
+  .sugg div:hover { background:var(--rowline); }
   .sugg .cat { margin-left:auto; }
   .chips { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
   .chip { display:inline-flex; align-items:center; gap:6px; background:var(--card);
@@ -380,7 +384,7 @@ BOARD_HTML = """<!doctype html>
                 max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .feed { background:var(--card); border:1px solid var(--line); border-radius:12px;
           padding:10px 0; max-height:calc(100vh - 260px); overflow:auto; }
-  .row { display:flex; gap:14px; padding:9px 20px; border-bottom:1px solid #1c273b;
+  .row { display:flex; gap:14px; padding:9px 20px; border-bottom:1px solid var(--rowline);
          font-size:1.02rem; align-items:baseline; }
   .row:last-child { border-bottom:none; }
   .row .ts { color:var(--dim); font-family:ui-monospace,Consolas,monospace; font-size:.86rem; white-space:nowrap; }
@@ -399,6 +403,7 @@ BOARD_HTML = """<!doctype html>
   <header>
     <h1>Byte<span>Clear</span> · Live Activity</h1>
     <span class="badge">LOCAL ONLY · 127.0.0.1</span>
+    <button id="btn-theme" class="btn" title="Switch light / dark">&#9788; Light</button>
     <button id="btn-rec" title="Record the live view to a local .webm video (stays on this machine)">&#9679; Record</button>
     <span id="rec-status"></span>
     <span class="hint">Raw evidence never leaves this machine · Zero LLM</span>
@@ -441,6 +446,31 @@ const feed = document.getElementById('feed');
 const rowsBuf = [];
 const stats = { total: 0, proc: 0, clip: 0, chain: 'OK' };
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+/* ---------- Theme: dark (default) / light, persisted locally ---------- */
+const rootEl = document.documentElement;
+function setTheme(t) {
+  rootEl.dataset.theme = t;
+  try { localStorage.setItem('bc_theme', t); } catch (e) {}
+  const b = document.getElementById('btn-theme');
+  if (b) b.innerHTML = t === 'light' ? '&#9789; Dark' : '&#9788; Light';
+}
+(function initTheme() {
+  let t = 'dark';
+  try { t = localStorage.getItem('bc_theme') || 'dark'; } catch (e) {}
+  const q = new URLSearchParams(location.search).get('theme');
+  if (q === 'light' || q === 'dark') t = q;
+  setTheme(t);
+})();
+document.getElementById('btn-theme').addEventListener('click', () =>
+  setTheme(rootEl.dataset.theme === 'light' ? 'dark' : 'light'));
+function pal() {
+  return rootEl.dataset.theme === 'light'
+    ? { bg:'#f5f7fb', line:'#d9e1ee', card:'#ffffff', accent:'#1f6fd6', text:'#1a2433',
+        muted:'#5a6a82', dim:'#8a97ab', rec:'#d13438', replay:'#b7791f' }
+    : { bg:'#0e1420', line:'#25334d', card:'#161f30', accent:'#4da3ff', text:'#e8edf5',
+        muted:'#8fa0b8', dim:'#5a6a82', rec:'#e5484d', replay:'#f5a524' };
+}
 
 /* ---------- Registry search + monitor watchlist (add/remove which agents to play) ---------- */
 let registry = [], watchlist = [], selAgent = null, licensed = false;
@@ -652,22 +682,22 @@ function fmtClock(ms) {
 }
 function drawStage(recElapsed) {
   const W = cv.width, H = cv.height;
-  ctx.fillStyle = '#0e1420'; ctx.fillRect(0, 0, W, H);
-  ctx.strokeStyle = '#25334d'; ctx.lineWidth = 2;
+  ctx.fillStyle = pal().bg; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = pal().line; ctx.lineWidth = 2;
   ctx.strokeRect(1, 1, W - 2, H - 2);
   // Header
   ctx.textBaseline = 'alphabetic';
   ctx.font = '700 40px "Segoe UI", Roboto, sans-serif';
-  ctx.fillStyle = '#e8edf5'; ctx.fillText('Byte', 44, 78);
-  ctx.fillStyle = '#4da3ff'; ctx.fillText('Clear', 44 + ctx.measureText('Byte').width, 78);
+  ctx.fillStyle = pal().text; ctx.fillText('Byte', 44, 78);
+  ctx.fillStyle = pal().accent; ctx.fillText('Clear', 44 + ctx.measureText('Byte').width, 78);
   ctx.font = '400 26px "Segoe UI", Roboto, sans-serif';
-  ctx.fillStyle = '#e8edf5'; ctx.fillText('· Live Activity', 44 + ctx.measureText('ByteClear').width + 14, 76);
+  ctx.fillStyle = pal().text; ctx.fillText('· Live Activity', 44 + ctx.measureText('ByteClear').width + 14, 76);
   ctx.font = '600 15px "Segoe UI", Roboto, sans-serif';
-  ctx.strokeStyle = '#4da3ff'; ctx.fillStyle = '#4da3ff';
+  ctx.strokeStyle = pal().accent; ctx.fillStyle = pal().accent;
   ctx.strokeRect(640, 48, 220, 34);
   ctx.fillText('LOCAL ONLY · 127.0.0.1', 664, 71);
   ctx.font = '400 15px "Segoe UI", Roboto, sans-serif';
-  ctx.fillStyle = '#5a6a82';
+  ctx.fillStyle = pal().dim;
   ctx.fillText('Raw evidence never leaves this machine · Zero LLM', 900, 70);
   // KPI cards
   const kpis = [[String(stats.total), 'EVENTS'], [String(stats.proc), 'PROCESS STARTS'],
@@ -675,20 +705,20 @@ function drawStage(recElapsed) {
   const kw = (W - 88 - 36) / 4;
   kpis.forEach((k, i) => {
     const x = 44 + i * (kw + 12);
-    ctx.fillStyle = '#161f30'; ctx.fillRect(x, 108, kw, 96);
-    ctx.strokeStyle = '#25334d'; ctx.strokeRect(x, 108, kw, 96);
+    ctx.fillStyle = pal().card; ctx.fillRect(x, 108, kw, 96);
+    ctx.strokeStyle = pal().line; ctx.strokeRect(x, 108, kw, 96);
     ctx.font = '700 40px "Segoe UI", Roboto, sans-serif';
-    ctx.fillStyle = '#4da3ff'; ctx.fillText(k[0], x + 20, 156);
+    ctx.fillStyle = pal().accent; ctx.fillText(k[0], x + 20, 156);
     ctx.font = '600 13px "Segoe UI", Roboto, sans-serif';
-    ctx.fillStyle = '#8fa0b8'; ctx.fillText(k[1], x + 20, 186);
+    ctx.fillStyle = pal().muted; ctx.fillText(k[1], x + 20, 186);
   });
   // Active agents strip
   ctx.font = '600 14px "Segoe UI", Roboto, sans-serif';
-  ctx.fillStyle = '#8fa0b8';
+  ctx.fillStyle = pal().muted;
   const agents = (window.__agents && window.__agents.length) ? window.__agents : [];
   ctx.fillText(agents.length ? 'ACTIVE AGENTS (' + agents.length + ')' : 'ACTIVE AGENTS: none detected', 44, 230);
   ctx.font = '700 17px "Segoe UI", Roboto, sans-serif';
-  ctx.fillStyle = '#4da3ff';
+  ctx.fillStyle = pal().accent;
   let ax = 250;
   for (const a of agents.slice(0, 3)) {
     const label = (a.name || a.exe.replace(/\\.exe$/i, '')) + ' (pid ' + a.pid + ')';
@@ -697,38 +727,38 @@ function drawStage(recElapsed) {
     ax += ctx.measureText(label).width + 24;
   }
   // Feed card
-  ctx.fillStyle = '#161f30'; ctx.fillRect(44, 246, W - 88, H - 246 - 60);
-  ctx.strokeStyle = '#25334d'; ctx.strokeRect(44, 246, W - 88, H - 246 - 60);
+  ctx.fillStyle = pal().card; ctx.fillRect(44, 246, W - 88, H - 246 - 60);
+  ctx.strokeStyle = pal().line; ctx.strokeRect(44, 246, W - 88, H - 246 - 60);
   const rows = rowsBuf.slice(-12);
   ctx.font = '400 17px ui-monospace, Consolas, monospace';
   rows.forEach((e, i) => {
     const y = 286 + i * 36;
-    ctx.fillStyle = '#5a6a82'; ctx.fillText(String(e.ts), 66, y);
-    ctx.fillStyle = '#4da3ff'; ctx.fillText(String(e.type), 262, y);
-    ctx.fillStyle = '#e8edf5'; ctx.fillText(String(e.line).slice(0, 76), 470, y);
-    ctx.fillStyle = '#5a6a82'; ctx.fillText('#seq ' + e.seq, W - 160, y);
+    ctx.fillStyle = pal().dim; ctx.fillText(String(e.ts), 66, y);
+    ctx.fillStyle = pal().accent; ctx.fillText(String(e.type), 262, y);
+    ctx.fillStyle = pal().text; ctx.fillText(String(e.line).slice(0, 76), 470, y);
+    ctx.fillStyle = pal().dim; ctx.fillText('#seq ' + e.seq, W - 160, y);
   });
   if (!rows.length) {
-    ctx.fillStyle = '#5a6a82';
+    ctx.fillStyle = pal().dim;
     ctx.font = '400 19px "Segoe UI", Roboto, sans-serif';
     ctx.fillText('Waiting for local agent activity…', 76, 320);
   }
   // Footer
   ctx.font = '400 14px "Segoe UI", Roboto, sans-serif';
-  ctx.fillStyle = '#5a6a82';
+  ctx.fillStyle = pal().dim;
   ctx.fillText('Deterministic rules · every line anchored to ledger #seq', 44, H - 28);
   // REC pill
   if (recorder && recorder.state === 'recording') {
-    ctx.fillStyle = '#e5484d';
+    ctx.fillStyle = pal().rec;
     ctx.beginPath(); ctx.arc(W - 232, 62, 9, 0, Math.PI * 2); ctx.fill();
     ctx.font = '700 17px "Segoe UI", Roboto, sans-serif';
-    ctx.fillStyle = '#e5484d';
+    ctx.fillStyle = pal().rec;
     ctx.fillText('REC ' + fmtClock(recElapsed), W - 214, 68);
   }
   // REPLAY pill
   if (window.__replay) {
     ctx.font = '700 15px "Segoe UI", Roboto, sans-serif';
-    ctx.fillStyle = '#f5a524';
+    ctx.fillStyle = pal().replay;
     ctx.fillText('REPLAY', 640, 112);
   }
 }
