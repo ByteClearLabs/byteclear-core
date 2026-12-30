@@ -5,7 +5,10 @@ Drop-in for third-party agents:
     em = ReceiptEmitter(agent="my-agent", signing_key="shared-secret")
     em.emit("browser.navigate", "https://example.com", claimed="opened page")
 
-The emitted JSONL can be cross-checked against the ByteClear ledger and reconciliation engine.
+Events follow the open Action Event Protocol v0.1 (protocol/ in byteclear-core), so any
+ledger-compatible tool can ingest the JSONL. The demo reconciliation engine (byteclear.py
+reconcile-demo) shows how self-reports are cross-checked against observed side-channel events;
+production cross-checks run server-side and are closed-source.
 Self-reports are always tagged source="sdk" / confidence="self-reported" — not proof,
 only verifiable promises.
 """
