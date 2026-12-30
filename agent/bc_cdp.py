@@ -1,9 +1,11 @@
 """
-ByteClear 本机 Chrome CDP 旁路接入 v0.1（只读订阅，不注入脚本，不依赖 agent 配合）
+ByteClear local Chrome CDP out-of-band capture v0.1 (read-only subscription; no script injection, no agent cooperation required).
 
-本模块 attach 到用户**本机已运行的 Chrome**，只读实录真实导航与网络请求，可写入本地哈希链账本（不启动独立 headless 浏览器）。
+This module attaches to the user's *already running local Chrome*, records actual navigations and network
+requests read-only, and can append them to the local hash-chain ledger (no separate headless browser).
 
-Chrome 136+ 约束：默认用户数据目录禁止 --remote-debugging-port，必须使用独立 --user-data-dir。
+Chrome 136+ constraint: the default user-data-dir forbids --remote-debugging-port; a dedicated
+--user-data-dir is required.
 """
 import json
 import os
@@ -25,7 +27,7 @@ def probe(port):
 
 
 def discover():
-    """发现本机已开启 CDP 的调试端口"""
+    """Find local debugging ports with CDP enabled."""
     return [p for p in CANDIDATE_PORTS if probe(p)]
 
 
@@ -37,18 +39,18 @@ def targets(port):
 
 def guide():
     profile = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "ByteClear", "chrome-profile")
-    print("[cdp] 未发现本机 Chrome 调试端口。要接入你正在用的 Chrome：")
-    print("  1) 完全退出 Chrome（所有窗口）")
-    print(f'  2) 用独立 profile 启动："{CHROME_WIN}" --remote-debugging-port=9222 --user-data-dir="{profile}"')
-    print("     （Chrome 136+ 禁止默认 profile 带调试端口；独立 profile 可保留扩展与登录态）")
-    print("  3) 运行 byteclear.exe browser-connect --seconds 30 --ledger")
-    print("  4) 打开 byteclear.exe live 或 http://127.0.0.1:8765 实时查看")
-    print("  说明：仅只读订阅 CDP 事件，原始 URL 只写本机账本，不出本机。")
+    print("[cdp] No local Chrome debugging port found. To attach to your running Chrome:")
+    print("  1) Quit Chrome completely (all windows)")
+    print(f'  2) Launch with a dedicated profile: "{CHROME_WIN}" --remote-debugging-port=9222 --user-data-dir="{profile}"')
+    print("     (Chrome 136+ forbids debugging on the default profile; a separate profile keeps extensions and sessions)")
+    print("  3) Run byteclear.exe browser-connect --seconds 30 --ledger")
+    print("  4) Open byteclear.exe live or http://127.0.0.1:8765 for the live view")
+    print("  Note: read-only CDP subscription only; raw URLs are written to the local ledger and never leave this machine.")
     return False
 
 
 class _Pump:
-    """单 target 的 CDP 单一接收泵（避免 rpc 与事件 collector 抢 ws.recv）"""
+    """Single CDP receive pump per target (prevents rpc and event collector from competing on ws.recv)."""
 
     def __init__(self, ws_url):
         import websocket
@@ -105,7 +107,7 @@ class _Pump:
 
 
 def capture(seconds=15, port=None, ledger=False, url=None):
-    """attach 本机 Chrome，只读采集导航/网络请求；ledger=True 时写本地哈希链账本"""
+    """Attach to local Chrome, read-only capture of navigations/network requests; ledger=True writes to the local hash-chain ledger."""
     ports = [port] if port else discover()
     if not ports:
         guide()
@@ -113,7 +115,7 @@ def capture(seconds=15, port=None, ledger=False, url=None):
     port = ports[0]
     tabs = targets(port)
     if not tabs:
-        print("[cdp] 调试端口可用，但没有打开的标签页")
+        print("[cdp] Debug port available, but no open tabs")
         return []
     pumps = []
     for t in tabs:
@@ -125,14 +127,14 @@ def capture(seconds=15, port=None, ledger=False, url=None):
         except Exception:
             continue
     if not pumps:
-        print("[cdp] 无法订阅任何标签页")
+        print("[cdp] Unable to subscribe to any tab")
         return []
     if url:
         try:
             pumps[0].rpc("Page.navigate", {"url": url})
         except Exception:
             pass
-    print(f"[cdp] attach 本机 Chrome :{port}（{len(pumps)} 个标签页，只读订阅 {seconds}s）")
+    print(f"[cdp] Attached to local Chrome :{port} ({len(pumps)} tabs, read-only subscription {seconds}s)")
     threads = [threading.Thread(target=p.pump, args=(seconds,), daemon=True) for p in pumps]
     for th in threads:
         th.start()
@@ -166,19 +168,19 @@ def capture(seconds=15, port=None, ledger=False, url=None):
                 }
                 bc_agent.append_event(con, ev)
             ok, msg = bc_agent.verify_chain(con)
-            print(f"[cdp] 写入本地账本 {len(acts)} 条（{msg}）")
+            print(f"[cdp] Appended {len(acts)} events to local ledger ({msg})")
         finally:
             con.close()
     return acts
 
 
 def background_loop(interval=60):
-    """供 serve 调用的静默守护：发现本机 CDP 端口则周期性只读 attach"""
+    """Silent daemon used by serve: periodically attach read-only when a local CDP port is discovered."""
     while True:
         ports = discover()
         if ports:
             try:
                 capture(40, port=ports[0], ledger=True)
             except Exception as e:
-                print(f"[cdp] 后台 attach 跳过：{e}", flush=True)
+                print(f"[cdp] Background attach skipped: {e}", flush=True)
         time.sleep(interval)

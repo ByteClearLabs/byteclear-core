@@ -1,12 +1,13 @@
-"""ByteClear SDK v0.1 — 签名回执（开源，MIT）
+"""ByteClear SDK v0.1 — signed receipts (open source, MIT).
 
-第三方 agent 接入即用：
+Drop-in for third-party agents:
     from byteclear_sdk import ReceiptEmitter
     em = ReceiptEmitter(agent="my-agent", signing_key="shared-secret")
     em.emit("browser.navigate", "https://example.com", claimed="opened page")
 
-发出的 JSONL 可被 ByteClear 对账引擎与本地账本交叉验证。
-自报永远标记 source="sdk" / confidence="self-reported"——不构成信任，只是可验证承诺。
+The emitted JSONL can be cross-checked against the ByteClear ledger and reconciliation engine.
+Self-reports are always tagged source="sdk" / confidence="self-reported" — not proof,
+only verifiable promises.
 """
 import hashlib
 import hmac
@@ -19,7 +20,7 @@ SCHEMA_VERSION = "0.1"
 
 
 def canonical(ev):
-    """签名覆盖的规范字段（不含 sig 自身；detail 排序保证稳定）。"""
+    """Canonical field set covered by the signature (excludes sig itself; detail sorted for stability)."""
     base = {k: ev[k] for k in ("v", "id", "ts", "source", "confidence", "type", "subject")}
     base["detail"] = ev.get("detail", {})
     return json.dumps(base, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")

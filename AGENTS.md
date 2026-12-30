@@ -9,7 +9,7 @@ Instructions for coding agents working in this repository or integrating the Byt
 - Production reconciliation engine, evidence cloud and compliance components are closed-source and intentionally absent from this repo. Do not attempt to implement or reference closed-source modules (`bc_reconcile`) as dependencies.
 
 ## Install
-- `pip install byteclear-sdk` (v0.1.0, MIT, zero dependencies) or copy `sdk/python/byteclear_sdk.py` directly.
+- `pip install byteclear-sdk` (v0.1.1, MIT, zero dependencies) or copy `sdk/python/byteclear_sdk.py` directly.
 
 ## Conventions
 - Protocol v0.1 schema: `protocol/action-event-v0.1.schema.json`. `source` and `confidence` are strictly bound; never emit `observer.*` from SDK code.

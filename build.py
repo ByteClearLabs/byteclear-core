@@ -1,4 +1,4 @@
-"""ByteClear Ledger 打包脚本（本地 build，输出 dist/byteclear.exe）"""
+"""ByteClear Ledger packaging script (local build, outputs dist/byteclear.exe)."""
 import os
 import subprocess
 import sys

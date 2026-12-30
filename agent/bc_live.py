@@ -1,8 +1,9 @@
 """
-ByteClear 本地实时活动看板 v0.1 — 分层递进对外表述的第一层落点（Watch them work）
+ByteClear local live activity board v0.1 — the first layer of the layered public message ("Watch them work").
 
-仅监听 127.0.0.1：原始证据不出本机，不上云，零 LLM。
-规则引擎复用 bc_agent.RULES，每句仍锚定 #seq；大屏投屏与团队讨论可直接打开 http://127.0.0.1:8765
+Loopback only: raw evidence never leaves this machine, never goes to the cloud, zero LLM.
+Reuses bc_agent.RULES; every line is anchored to a ledger #seq. Open http://127.0.0.1:8765 on a
+shared screen or in team discussions.
 """
 import argparse
 import json
@@ -18,7 +19,7 @@ DEFAULT_PORT = 8765
 
 
 def snapshot(since=0, limit=60):
-    """返回本地账本的增量事件与统计（全部来自本机 SQLite）"""
+    """Return incremental events and stats from the local ledger (all from local SQLite)."""
     con = bc_agent.open_ledger()
     try:
         rows = con.execute(
@@ -173,7 +174,7 @@ class LocalServer(ThreadingHTTPServer):
 def start(port=DEFAULT_PORT):
     srv = LocalServer(("127.0.0.1", port), Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"[live] 本地实时看板：http://127.0.0.1:{port}（仅 loopback，原始证据不出本机）", flush=True)
+    print(f"[live] Local live activity board: http://127.0.0.1:{port} (loopback only; raw evidence never leaves this machine)", flush=True)
     return srv
 
 

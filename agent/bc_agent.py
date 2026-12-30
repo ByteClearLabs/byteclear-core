@@ -1,13 +1,14 @@
 """
-ByteClear Ledger 旁路捕获与本地行动账本 v0.1
-旁路捕获：Windows 管理员态内核事件（Win32_ProcessStartTrace/StopTrace，内核 ETW 通道的 WMI 消费，免驱动签名、不依赖 agent 配合）
-行动账本：本地 SQLite + SHA-256 哈希链
+ByteClear Ledger side-channel capture and local action ledger v0.1
+Side-channel capture: Windows administrator-mode kernel events (Win32_ProcessStartTrace /
+StopTrace, WMI consumer of the ETW channel; no driver signature, no agent cooperation).
+Action ledger: local SQLite + SHA-256 hash chain.
 
-用法：
-  python agent/bc_agent.py capture --seconds 15      # 实时捕获 N 秒，写本地账本
-  python agent/bc_agent.py verify                    # 校验全链哈希
-  python agent/bc_agent.py tail --n 10               # 看最近事件
-  python agent/bc_agent.py stats                     # 账本统计
+Usage:
+  python agent/bc_agent.py capture --seconds 15      # capture N seconds into local ledger
+  python agent/bc_agent.py verify                    # verify full chain hashes
+  python agent/bc_agent.py tail --n 10               # show recent events
+  python agent/bc_agent.py stats                     # ledger statistics
 """
 import argparse
 import ctypes
@@ -30,10 +31,11 @@ LEDGER_DB = os.path.join(DATA_DIR, "ledger.db")
 
 def require_admin():
     if not ctypes.windll.shell32.IsUserAnAdmin():
-        sys.exit("[ERROR] 需要管理员权限运行（管理员态内核事件消费，免驱动签名，见 docs/04）")
+        sys.exit("[ERROR] Administrator privileges required (admin-mode kernel event "
+                 "consumer; no driver signature needed).")
 
 
-# ---------- 行动账本（哈希链） ----------
+# ---------- Action ledger (hash chain) ----------
 
 def open_ledger():
     os.makedirs(DATA_DIR, exist_ok=True)
@@ -79,28 +81,29 @@ def verify_chain(con):
         "SELECT * FROM events ORDER BY seq"
     ):
         if prev_hash != prev:
-            return False, f"seq {seq}: prev_hash 断链"
+            return False, f"seq {seq}: prev_hash chain broken"
         want = hashlib.sha256(f"{ts}|{typ}|{subject}|{detail}|{prev_hash}".encode("utf-8")).hexdigest()
         if h != want:
-            return False, f"seq {seq}: hash 不匹配（事件被篡改或库被改动）"
+            return False, f"seq {seq}: hash mismatch (event tampered or DB modified)"
         prev = h
         n += 1
-    return True, f"共 {n} 条事件，链完整"
+    return True, f"{n} events, chain intact"
 
 
-# ---------- 规则引擎时间线（零 LLM，每句锚定原始证据 seq） ----------
+# ---------- Rules-based timeline (zero LLM, every line anchored to raw evidence seq) ----------
 
 RULES = {
-    "process.start": lambda subject, d: f"启动 {subject}（pid {d.get('pid', '?')}"
-        + (f"，命令行 {d['cmdline'][:120]}" if d.get("cmdline") else "") + "）",
-    "process.stop": lambda subject, d: f"退出 {subject}（pid {d.get('pid', '?')}）",
-    "clipboard.write": lambda subject, d: f"写入剪贴板（{d.get('chars', '?')} 字符，sha {str(d.get('sha256', ''))[:12]}…）",
-    "file.change": lambda subject, d: f"文件{d.get('action', '?')}：{subject}",
-    "sdk.self_report": lambda subject, d: f"SDK 自报「{d.get('claimed', '?')}：{subject}」",
-    "browser.navigate": lambda subject, d: f"浏览器导航 {subject}",
-    "browser.request": lambda subject, d: f"网络请求 {subject}",
-    "reconcile.result": lambda subject, d: f"对账完成（{subject}）"
-        + (f"：{'; '.join(f['detail'][:60] for f in d.get('flags', [])[:3])}" if d.get("flags") else "：无偏差"),
+    "process.start": lambda subject, d: f"Started {subject} (pid {d.get('pid', '?')}"
+        + (f", cmdline {d['cmdline'][:120]}" if d.get("cmdline") else "") + ")",
+    "process.stop": lambda subject, d: f"Exited {subject} (pid {d.get('pid', '?')})",
+    "clipboard.write": lambda subject, d: f"Clipboard write ({d.get('chars', '?')} chars, sha {str(d.get('sha256', ''))[:12]}...)",
+    "file.change": lambda subject, d: f"File {d.get('action', '?')}: {subject}",
+    "sdk.self_report": lambda subject, d: f"SDK self-report '{d.get('claimed', '?')}: {subject}'",
+    "browser.navigate": lambda subject, d: f"Browser navigation {subject}",
+    "browser.request": lambda subject, d: f"Network request {subject}",
+    "reconcile.result": lambda subject, d: f"Reconciliation completed ({subject})"
+        + (": " + ", ".join(f"{f['severity']} flag: {f['kind'].replace('-', ' ')}" for f in d.get("flags", [])[:3])
+           if d.get("flags") else ": no deviations"),
 }
 
 
@@ -129,16 +132,16 @@ def make_receipt(con, path):
         "SELECT subject, COUNT(*) c FROM events WHERE type='process.start' GROUP BY subject ORDER BY c DESC LIMIT 5"
     ).fetchall()
     ok, msg = verify_chain(con)
-    window = f"{first_row[0][:19]} 至 {last_row[0][:19]}" if first_row and last_row else "暂无事件"
-    tail = f"SHA-256 链尾 {last_row[1][:16]}…（{msg}）" if last_row else f"空链（{msg}）"
+    window = f"{first_row[0][:19]} to {last_row[0][:19]}" if first_row and last_row else "no events"
+    tail = f"SHA-256 chain tail {last_row[1][:16]}... ({msg})" if last_row else f"empty chain ({msg})"
     text = (
-        "═══ ByteClear 行动回执 ═══\n"
-        f"观测窗口：{window}\n"
-        f"事件总数：{n}（启动 {starts} 次）\n"
-        "最常启动：\n"
-        + ("".join(f"  {i+1}. {s} × {c}\n" for i, (s, c) in enumerate(top)) if top else "  （无）\n")
-        + f"完整性：{tail}\n"
-        f"锚点：每句可回溯 {LEDGER_DB} seq；原始证据不出本机。\n"
+        "═══ ByteClear Action Receipt ═══\n"
+        f"Observation window: {window}\n"
+        f"Total events: {n} ({starts} process starts)\n"
+        "Most started:\n"
+        + ("".join(f"  {i+1}. {s} x {c}\n" for i, (s, c) in enumerate(top)) if top else "  (none)\n")
+        + f"Integrity: {tail}\n"
+        f"Anchors: every line traces back to {LEDGER_DB} seq; raw evidence stays on this machine.\n"
         f"—— ByteClear · byteclear.dev · {datetime.now(timezone.utc).isoformat()[:19]}"
     )
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -147,7 +150,7 @@ def make_receipt(con, path):
     return path, text
 
 
-# ---------- 旁路捕获（内核 ETW 通道的 WMI 消费） ----------
+# ---------- Side-channel capture (WMI consumer of kernel ETW channel) ----------
 
 def now_iso():
     return datetime.now(timezone.utc).isoformat()
@@ -214,7 +217,7 @@ def clipboard_watch(q):
                           "preview": content[:80].replace("\n", " ")}})
 
 
-FILE_ACTIONS = {1: "新增", 2: "删除", 3: "修改", 4: "改名", 5: "改名落点"}
+FILE_ACTIONS = {1: "created", 2: "deleted", 3: "modified", 4: "renamed", 5: "rename target"}
 IGNORE_SEGMENTS = ("~$", ".tmp", ".crdownload", ".part", "Temp", "tmp")
 
 
@@ -271,8 +274,8 @@ def capture(seconds):
             threading.Thread(target=file_watch, args=(q, root), daemon=True).start()
             watched.append(d)
 
-    print(f"[cap] 内核事件订阅成功（管理员态，免驱动签名）+ 剪贴板 + 文件热点目录（{', '.join(watched)}）")
-    print(f"[cap] 捕获 {seconds}s，账本={LEDGER_DB}（原始事件不出本机）")
+    print(f"[cap] Kernel event subscriptions active (admin mode, no driver signature) + clipboard + hot folders ({', '.join(watched)})")
+    print(f"[cap] Capturing {seconds}s, ledger={LEDGER_DB} (raw events stay on this machine)")
     deadline = time.time() + seconds
     n = 0
     try:
@@ -283,11 +286,11 @@ def capture(seconds):
                 continue
             h = append_event(con, record)
             n += 1
-            print(f"[led] {n:3d} {record['type']:<13} {record['subject']} hash={h[:12]}…")
+            print(f"[led] {n:3d} {record['type']:<13} {record['subject']} hash={h[:12]}...")
     except KeyboardInterrupt:
         pass
     ok, msg = verify_chain(con)
-    print(f"[cap] 结束：本次 {n} 条事件；{msg}")
+    print(f"[cap] Done: {n} events this window; {msg}")
     con.close()
 
 

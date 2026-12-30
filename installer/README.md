@@ -1,32 +1,32 @@
-# ByteClear Ledger v0.1 — Windows 安装说明
+# ByteClear Ledger v0.1 — Windows Installation
 
-> 观察者必须独立于被观察者。本地旁路实录，原始证据不出本机。
+> The observer must be independent of the observed. Local out-of-band capture; raw evidence never leaves this machine.
 
-## 安装
+## Install
 
-1. 解压 `byteclear-ledger-0.1-win64.zip`（含 `byteclear.exe`、`install.bat`、`uninstall.bat`）。
-2. 右键 `install.bat` → **以管理员身份运行**。
-   - 管理员态用于消费 Windows 内核 ETW 进程事件（免驱动签名），不需要安装内核驱动。
-   - 安装器把 `byteclear.exe` 复制到 `%LOCALAPPDATA%\ByteClear`，并注册 `ByteClearLedger` 开机自启计划任务（`serve` 连续守护，每 300 秒重启捕获窗口）。
+1. Extract `byteclear-ledger-0.1-win64.zip` (contains `byteclear.exe`, `install.bat`, `uninstall.bat`).
+2. Right-click `install.bat` → **Run as administrator**.
+   - Admin privileges are used to consume Windows kernel ETW process events (no driver signing required); no kernel driver is installed.
+   - The installer copies `byteclear.exe` to `%LOCALAPPDATA%\ByteClear` and registers the `ByteClearLedger` logon auto-start task (`serve` daemon, restarts the capture window every 300s).
 
-## 实时看板（大屏 / 团队讨论）
+## Live activity board (screen share / team discussion)
 
-`serve` 守护启动时会同时开启本地实时活动看板：浏览器打开 **http://127.0.0.1:8765** 即可投屏，每秒增量刷新当前 agent 活动与规则时间线，每句锚定 `#seq`。只看本机账本、零 LLM、不上云；仅监听 loopback，局域网与公网不可访问。单独启动（不开始捕获）：`byteclear.exe live --port 8765`。
+When the `serve` daemon starts, it also opens a local live activity board: open **http://127.0.0.1:8765** in your browser to project it. It refreshes incrementally every second with current agent activity and the rules timeline, every line anchored to `#seq`. Reads only the local ledger, zero LLM, no cloud; loopback only, unreachable from LAN or the public internet. To start only the board (without capture): `byteclear.exe live --port 8765`.
 
-## 接入你正在用的 Chrome（浏览器段旁路实录）
+## Attach to your running Chrome (browser-layer out-of-band capture)
 
-`serve` 会自动发现本机已开启 CDP 调试端口的 Chrome 并静默只读 attach；没有端口时运行 `byteclear.exe browser-connect --guide` 查看步骤。Chrome 136+ 禁止默认用户数据目录带 `--remote-debugging-port`，需要使用独立 profile：
+`serve` automatically discovers local Chrome instances with a CDP debugging port and silently attaches read-only; if none is found, run `byteclear.exe browser-connect --guide` for instructions. Chrome 136+ forbids `--remote-debugging-port` on the default user-data-dir, so a dedicated profile is required:
 
 ```bat
 "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="%LOCALAPPDATA%\ByteClear\chrome-profile"
 byteclear.exe browser-connect --seconds 30 --ledger
 ```
 
-只读订阅 `Page.frameNavigated` / `Network.requestWillBeSent`，不注入脚本；实录写入本机哈希链账本，原始 URL 不出本机。
+Read-only subscription to `Page.frameNavigated` / `Network.requestWillBeSent`, no script injection; observed events are appended to the local hash-chain ledger and raw URLs never leave this machine.
 
-## 常用命令
+## Common commands
 
-在 `%LOCALAPPDATA%\ByteClear` 下运行（或把该目录加入 PATH）：
+Run from `%LOCALAPPDATA%\ByteClear` (or add that folder to PATH):
 
 ```bat
 byteclear.exe status
@@ -39,27 +39,27 @@ byteclear.exe gate --share
 byteclear.exe verify
 ```
 
-`gate --share` 是**显式 opt-in** 的匿名使用指标上报：只发送 SHA-256(install_id)、回执数与事件类型计数，不发送任何原始事件/URL/预览/路径；公开汇总见 `https://byteclear.dev/api/v1/gate`。
+`gate --share` is **explicit opt-in** anonymous usage metrics: it sends only SHA-256(install_id), receipt counts and event-type counts — no raw events, URLs, previews or paths. Public aggregate: `https://byteclear.dev/api/v1/gate`.
 
-- `status`：install_id、事件数、回执数、链完整性、本地数据目录。
-- `timeline`：规则引擎生成的人类可读时间线，每句锚定 `#seq`，零 LLM。
-- `receipt`：导出可分享行动回执（只含统计与链尾哈希，不含原始证据）。
-- `gate`：输出本地安装与使用指标 JSON。
-- `verify`：逐条重算 SHA-256 哈希链。
+- `status`: install_id, event count, receipt count, chain integrity, local data directory.
+- `timeline`: human-readable rules-engine timeline, every line anchored to `#seq`, zero LLM.
+- `receipt`: export a shareable action receipt (statistics and chain-tail hash only, no raw evidence).
+- `gate`: print local install and usage metrics as JSON.
+- `verify`: recompute the SHA-256 hash chain event by event.
 
-## 捕获范围与隐私
+## Capture scope and privacy
 
-- 进程启动/退出：`Win32_ProcessStartTrace` / `StopTrace`（内核 ETW 通道的 WMI 消费）。
-- 剪贴板：仅存 SHA-256、长度与 80 字预览，不存全文。
-- 文件热点目录：Desktop / Documents / Downloads 的新增、修改、删除；过滤临时文件并去抖 2 秒。
-- 账本与回执存于本机 `%LOCALAPPDATA%\ByteClear`；云上不接收原始事件。
+- Process start/stop: `Win32_ProcessStartTrace` / `StopTrace` (WMI consumption of kernel ETW channels).
+- Clipboard: SHA-256, length and 80-char preview only; full text is never stored.
+- Hot folders: created/modified/deleted in Desktop / Documents / Downloads; temporary files filtered, 2s debounce.
+- Ledger and receipts live in `%LOCALAPPDATA%\ByteClear`; the cloud never receives raw events.
 
-## 卸载
+## Uninstall
 
-右键 `uninstall.bat` → **以管理员身份运行**。只删除计划任务与 EXE 副本，保留本地账本与回执。
+Right-click `uninstall.bat` → **Run as administrator**. Removes only the scheduled task and EXE copy; keeps the local ledger and receipts.
 
-## 开源与协议
+## Open source and protocol
 
-- 动作事件开放协议：`protocol/action-event-v0.1.schema.json`
-- Python SDK（HMAC-SHA256 签名回执）：`sdk/python/byteclear_sdk.py`
-- 许可：MIT · 站点：https://byteclear.dev · 联系：hello@byteclear.dev
+- Open action-event protocol: `protocol/action-event-v0.1.schema.json`
+- Python SDK (HMAC-SHA256 signed receipts): `sdk/python/byteclear_sdk.py`
+- License: MIT · Site: https://byteclear.dev · Contact: hello@byteclear.dev

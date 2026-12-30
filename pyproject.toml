@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "byteclear-sdk"
-version = "0.1.0"
+version = "0.1.1"
 description = "HMAC-SHA256 signed action receipts for AI agents (open action event protocol v0.1)"
 readme = "README.md"
 requires-python = ">=3.8"

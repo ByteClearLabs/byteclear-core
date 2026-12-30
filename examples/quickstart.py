@@ -1,11 +1,11 @@
-"""ByteClear 开放调用示例 v0.1（零外部依赖，直接运行）
+"""ByteClear open-call quickstart v0.1 (zero external dependencies; run directly).
 
-演示：
-  1) 第三方 agent 用 Python SDK 发出 HMAC-SHA256 签名自报（receipts.jsonl）
-  2) 验签 + 防篡改验证
-  3) 规范化序列化字段与协议 v0.1 对齐
+Demonstrates:
+  1) A third-party agent emits HMAC-SHA256 signed self-reports via the Python SDK (receipts.jsonl)
+  2) Signature verification and tamper rejection
+  3) Canonical serialized fields aligned with protocol v0.1
 
-运行：python examples/quickstart.py
+Run: python examples/quickstart.py
 """
 import os
 import sys
@@ -24,7 +24,7 @@ def main():
     if os.path.exists(tmp):
         os.remove(tmp)
 
-    # agent 侧发签名回执（自报，source=sdk / confidence=self-reported）
+    # Agent side: emit signed self-reports (source=sdk, confidence=self-reported)
     em = ReceiptEmitter(agent="my-agent", signing_key=KEY, out=tmp)
     em.emit("browser.navigate", "https://example.com", claimed="opened page")
     em.emit("browser.navigate", "https://example.org/features", claimed="opened page")
@@ -36,12 +36,12 @@ def main():
     tampered["subject"] = "https://evil.example"
     assert not verify(tampered, KEY), "tamper must be rejected"
 
-    print("═══ ByteClear 开放调用示例 ═══")
-    print(f"SDK 签名回执：{len(receipts)} 条（验签 OK，篡改拒收 OK）→ {tmp}")
+    print("=== ByteClear Open-Call Quickstart ===")
+    print(f"SDK signed receipts: {len(receipts)} (signature OK, tamper rejected OK) -> {tmp}")
     for ev in receipts:
         print(f"  {ev['source']:<4} {ev['confidence']:<14} {ev['type']:<18} {ev['subject']}")
-    print("\n口径：自报不构成信任，只是可验证承诺；原始证据不出本机。")
-    print("本机旁路实录 + 哈希链账本见 byteclear.py；生产级对账引擎属闭源组件。")
+    print("\nNote: self-reports are not proof, only verifiable promises; raw evidence never leaves this machine.")
+    print("For local out-of-band capture + hash-chain ledger, see byteclear.py; the production reconciliation engine is closed-source.")
 
 
 if __name__ == "__main__":

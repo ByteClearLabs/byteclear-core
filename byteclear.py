@@ -1,8 +1,9 @@
-"""ByteClear Ledger 客户端统一入口 v0.1（可装机形态）
+"""ByteClear Ledger client unified entry point v0.1 (installable build).
 
-源码运行：python byteclear.py status
-装机运行：byteclear.exe status
-本地数据主权：账本/回执/install_id 全在 %LOCALAPPDATA%\\ByteClear（源码模式在 agent/data，便于开发）
+From source: python byteclear.py status
+Installed:   byteclear.exe status
+Local data sovereignty: ledger, receipts and install_id all live under %LOCALAPPDATA%\\ByteClear
+(in source mode, agent/data for development).
 """
 import argparse
 import hashlib
@@ -21,7 +22,7 @@ import bc_agent
 import bc_cdp
 import bc_live
 
-try:  # 对账引擎为闭源组件，仅在内部发行版存在；公开版不影响 Ledger 客户端独立运行
+try:  # Reconciliation engine is closed-source and only present in internal builds; the public Ledger client runs standalone.
     import bc_reconcile
 except ImportError:
     bc_reconcile = None
@@ -73,7 +74,7 @@ GATE_ENDPOINT = "https://byteclear.dev/api/v1/gate"
 
 
 def gate(share=False):
-    """本地可观测的安装与使用指标；--share 为显式 opt-in，仅上传匿名指纹与计数"""
+    """Local observability of installs and usage; --share is explicit opt-in and uploads only an anonymous fingerprint and counts."""
     import urllib.request
     ident = install_id()
     con = bc_agent.open_ledger()
@@ -117,20 +118,20 @@ def gate(share=False):
 
 
 def serve(port=bc_live.DEFAULT_PORT):
-    """连续守护：本地实时看板 + 每 300 秒重启一次捕获窗口（避免长时 WMI 订阅静默失效）"""
-    print("[serve] ByteClear Ledger 守护启动（原始证据不出本机）", flush=True)
+    """Continuous daemon: local live board + restart the capture window every 300s (avoids silent long-lived WMI subscription expiry)."""
+    print("[serve] ByteClear Ledger daemon started (raw evidence never leaves this machine)", flush=True)
     bc_live.start(port)
     threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
     while True:
         try:
             bc_agent.capture(300)
         except Exception as e:
-            print(f"[serve] 捕获窗口异常：{e}", flush=True)
+            print(f"[serve] Capture window error: {e}", flush=True)
         time.sleep(1)
 
 
 def live(port=bc_live.DEFAULT_PORT):
-    """只启动本地实时看板（读现有账本，不启动捕获）"""
+    """Start only the local live activity board (reads existing ledger; does not start capture)."""
     srv = bc_live.start(port)
     try:
         while True:
@@ -144,7 +145,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     g = sub.add_parser("gate"); g.add_argument("--share", action="store_true",
-        help="显式 opt-in：仅上传匿名 install 指纹与计数到匿名统计端点")
+        help="Explicit opt-in: upload only an anonymous install fingerprint and counts to the anonymous metrics endpoint")
     s = sub.add_parser("serve"); s.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
     l = sub.add_parser("live"); l.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
     c = sub.add_parser("capture"); c.add_argument("--seconds", type=int, default=15)
@@ -160,8 +161,8 @@ def main():
     bc.add_argument("--seconds", type=int, default=15)
     bc.add_argument("--port", type=int, default=None)
     bc.add_argument("--url", default=None)
-    bc.add_argument("--ledger", action="store_true", help="把实录写入本地哈希链账本")
-    bc.add_argument("--guide", action="store_true", help="打印本机 Chrome 接入步骤")
+    bc.add_argument("--ledger", action="store_true", help="Append observed events to the local hash-chain ledger")
+    bc.add_argument("--guide", action="store_true", help="Print local Chrome attach instructions")
     args = ap.parse_args()
     if args.cmd == "status":
         status()
@@ -197,7 +198,7 @@ def main():
         bc_reconcile.demo()
     elif args.cmd == "browser":
         acts = bc_reconcile.browser_capture(args.seconds, args.url)
-        print(f"[cdp] 捕获 {len(acts)} 条浏览器动作")
+        print(f"[cdp] Captured {len(acts)} browser actions")
         for a in acts[:20]:
             print(f"  {a['type']:<9} {a['subject']}")
     elif args.cmd == "browser-connect":
@@ -205,7 +206,7 @@ def main():
             bc_cdp.guide()
         else:
             acts = bc_cdp.capture(args.seconds, port=args.port, ledger=args.ledger, url=args.url)
-            print(f"[cdp] 本机 Chrome 实录 {len(acts)} 条")
+            print(f"[cdp] Observed {len(acts)} local Chrome events")
             for a in acts[:20]:
                 print(f"  {a['type']:<9} {a['subject']}")
 

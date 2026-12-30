@@ -14,7 +14,7 @@ The SDK emits signed self-reports (`source="sdk"`, `confidence="self-reported"`)
 
 ## Quick start
 ```bash
-pip install byteclear-sdk        # https://pypi.org/project/byteclear-sdk/0.1.0/
+pip install byteclear-sdk        # https://pypi.org/project/byteclear-sdk/0.1.1/
 python examples/quickstart.py
 cp sdk/python/byteclear_sdk.py your_project/
 python byteclear.py serve        # starts local live view http://127.0.0.1:8765
