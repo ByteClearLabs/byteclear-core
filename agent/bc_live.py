@@ -11,8 +11,8 @@ and is never uploaded.
 
 Watchlist: search the platform agent registry (functional categories), add/remove monitored
 agents, click a card to focus playback on one agent. Replay the ledger history (recordable)
-and export to CSV/JSON — the free window is 30 minutes; extended windows are an organization
-subscription feature (license key verified against the licensing endpoint). All local-only.
+and export to CSV/JSON — the free window is 30 minutes; extended windows are free during the
+beta (email hello@byteclear.dev for a license key). All local-only.
 """
 import argparse
 import csv
@@ -77,13 +77,14 @@ def save_watchlist(wl):
 
 
 # ---------- Replay/export window licensing ----------
-# Free: 30-minute replay/export window. Extended windows are an organization
-# subscription feature; the license key is verified against the licensing endpoint
-# (KV-issued, revocable) and cached locally for one hour.
+# Free: 30-minute replay/export window. Extended windows are free during the beta:
+# users email hello@byteclear.dev and we issue a license key from /admin; the key is
+# verified against the licensing endpoint (revocable) and cached locally for one hour.
 FREE_WINDOW_MIN = 30
 LICENSED_WINDOW_MIN = 1440
 LICENSE_FILE = "license.json"
 LICENSE_ENDPOINT = "https://byteclear.dev/api/v1/license/check"
+LICENSE_CONTACT = "hello@byteclear.dev"
 _lic_lock = threading.Lock()
 _lic_cache = {"checked_at": 0.0, "state": None}
 
@@ -445,8 +446,9 @@ document.addEventListener('click', e => {
       document.getElementById('btn-csv6').style.display = '';
     } else {
       pl.innerHTML = 'Replay and export window: ' + (l.free_window_minutes || 30) +
-        ' minutes (free) · extended windows are an organization subscription — ' +
-        '<a href="https://byteclear.dev/#org" style="color:#4da3ff">see plans</a>' +
+        ' minutes (free) · extended windows are free during beta — ' +
+        '<a href="mailto:hello@byteclear.dev" style="color:#4da3ff">email hello@byteclear.dev</a>' +
+        ' for a license key' +
         (l.error ? ' · ' + esc(l.error) : '');
     }
   } catch (e) {}
@@ -512,7 +514,7 @@ async function replayWindow(mins, label) {
   if (r.status === 402) {
     const d = await r.json().catch(() => ({}));
     replayStatus.textContent = 'Windows beyond ' + (d.free_window_minutes || 30) +
-      ' minutes require an organization subscription';
+      ' minutes are free during beta — email hello@byteclear.dev for a license key';
     return;
   }
   const d = await r.json();
@@ -745,9 +747,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, '{"error":"bad params"}', "application/json")
             if minutes is not None and minutes > max_window_min():
                 return self._send(402, json.dumps(
-                    {"error": "extended windows require an organization subscription",
+                    {"error": "windows beyond " + str(FREE_WINDOW_MIN) +
+                              " minutes are free during beta — email " + LICENSE_CONTACT +
+                              " for a license key",
                      "free_window_minutes": FREE_WINDOW_MIN,
-                     "subscribe": "https://byteclear.dev/#org"},
+                     "contact": "mailto:" + LICENSE_CONTACT},
                     ensure_ascii=False), "application/json; charset=utf-8")
             con = bc_agent.open_ledger()
             try:
@@ -774,9 +778,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, "bad params", "text/plain; charset=utf-8")
             if minutes is not None and minutes > max_window_min():
                 return self._send(402, json.dumps(
-                    {"error": "extended export windows require an organization subscription",
+                    {"error": "export windows beyond " + str(FREE_WINDOW_MIN) +
+                              " minutes are free during beta — email " + LICENSE_CONTACT +
+                              " for a license key",
                      "free_window_minutes": FREE_WINDOW_MIN,
-                     "subscribe": "https://byteclear.dev/#org"},
+                     "contact": "mailto:" + LICENSE_CONTACT},
                     ensure_ascii=False), "application/json; charset=utf-8")
             con = bc_agent.open_ledger()
             try:

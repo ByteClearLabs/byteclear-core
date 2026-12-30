@@ -145,7 +145,7 @@ def live(port=bc_live.DEFAULT_PORT):
 
 WELCOME = """
 ============================================================
- ByteClear Ledger v0.1.7
+ ByteClear Ledger v0.1.8
 ============================================================
  Installed to : {dest}
  Local ledger : {ledger}
@@ -159,8 +159,9 @@ WELCOME = """
    byteclear.exe activate --key KEY  organization license (extended replay/export)
    byteclear.exe gate --share      opt-in anonymous usage metrics
 
- Replay/export window: 30 minutes free; extended windows are an organization
- subscription. Raw evidence never leaves this machine. Full guide: README.md
+ Replay/export window: 30 minutes free; extended windows are free during the
+ beta — email hello@byteclear.dev for a license key.
+ Raw evidence never leaves this machine. Full guide: README.md
 ============================================================
 """
 
@@ -175,7 +176,7 @@ def welcome():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.7")
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.8")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
     a = sub.add_parser("activate")
@@ -218,7 +219,7 @@ def main():
                 os.remove(bc_live.license_path())
             print("License NOT valid: " + str(st.get("error") or
                   "key not recognized or expired"))
-            print("Subscribe at https://byteclear.dev/#org, then retry with your key.")
+            print("Request a free beta key at hello@byteclear.dev, then retry with your key.")
     elif args.cmd == "gate":
         gate(args.share)
     elif args.cmd == "serve":

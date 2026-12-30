@@ -1,4 +1,4 @@
-# ByteClear Ledger v0.1.7 — Windows Installation
+# ByteClear Ledger v0.1.8 — Windows Installation
 
 > The observer must be independent of the observed. Local out-of-band capture; raw evidence never leaves this machine.
 
