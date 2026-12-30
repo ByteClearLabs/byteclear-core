@@ -1,5 +1,5 @@
 @echo off
-REM ByteClear Ledger v0.1.5 - Windows installer (run as Administrator)
+REM ByteClear Ledger v0.1.6 - Windows installer (run as Administrator)
 setlocal
 if not "%~1"=="" goto :args
 net session >nul 2>&1

@@ -144,7 +144,7 @@ def live(port=bc_live.DEFAULT_PORT):
 
 WELCOME = """
 ============================================================
- ByteClear Ledger v0.1.5
+ ByteClear Ledger v0.1.6
 ============================================================
  Installed to : {dest}
  Local ledger : {ledger}
@@ -172,7 +172,7 @@ def welcome():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.5")
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.6")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
     g = sub.add_parser("gate"); g.add_argument("--share", action="store_true",

@@ -8,18 +8,142 @@ shared screen or in team discussions.
 Recording: one-click record of the on-screen activity into a local .webm video (deterministic
 canvas stage + MediaRecorder). Recording happens entirely in the browser, stays on this machine,
 and is never uploaded.
+
+Watchlist: search the platform agent registry (functional categories), add/remove monitored
+agents, click a card to focus playback on one agent. Replay the last hour of ledger history
+(recordable) and export the ledger to CSV/JSON — all local-only.
 """
 import argparse
+import csv
+import io
 import json
 import os
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
 import bc_agent
 
 DEFAULT_PORT = 8765
+
+# Platform agent registry: agents registered on the platform with functional
+# categories. Detection matches the FIRST entry whose marker appears in exe+cmdline,
+# so specific entries must come before generic ones.
+AGENT_REGISTRY = (
+    {"name": "CodeBuddy Genie", "markers": ("tsbx-launcher", "agent-harness"), "cat": "coding"},
+    {"name": "CodeBuddy", "markers": ("codebuddy",), "cat": "coding"},
+    {"name": "Claude Code", "markers": ("claude",), "cat": "coding"},
+    {"name": "OpenAI Codex", "markers": ("codex",), "cat": "coding"},
+    {"name": "OpenClaw", "markers": ("openclaw",), "cat": "assistant"},
+    {"name": "Cursor", "markers": ("cursor",), "cat": "coding"},
+    {"name": "Aider", "markers": ("aider",), "cat": "coding"},
+    {"name": "Cline", "markers": ("cline",), "cat": "coding"},
+    {"name": "Goose", "markers": ("goose",), "cat": "coding"},
+    {"name": "GitHub Copilot", "markers": ("copilot",), "cat": "coding"},
+    {"name": "OpenCode", "markers": ("opencode",), "cat": "coding"},
+    {"name": "Gemini CLI", "markers": ("gemini",), "cat": "coding"},
+    {"name": "LangGraph", "markers": ("langgraph",), "cat": "framework"},
+    {"name": "AutoGen", "markers": ("autogen",), "cat": "framework"},
+    {"name": "CrewAI", "markers": ("crewai",), "cat": "framework"},
+    {"name": "MCP Server", "markers": ("mcp",), "cat": "integration"},
+    {"name": "Generic Agent Host", "markers": ("agent",), "cat": "other"},
+)
+AGENT_MARKERS = tuple(m for r in AGENT_REGISTRY for m in r["markers"])
+
+# Monitor watchlist (add/remove which agents to watch); persisted next to the ledger.
+_wl_lock = threading.Lock()
+
+
+def _watchlist_path():
+    return os.path.join(bc_agent.DATA_DIR, "live_watchlist.json")
+
+
+def load_watchlist():
+    try:
+        with open(_watchlist_path(), encoding="utf-8") as f:
+            wl = json.load(f)
+        return [str(x) for x in wl] if isinstance(wl, list) else []
+    except Exception:
+        return []
+
+
+def save_watchlist(wl):
+    with _wl_lock:
+        with open(_watchlist_path(), "w", encoding="utf-8") as f:
+            json.dump(wl, f, ensure_ascii=False, indent=1)
+
+
+def detect_agents(con, scan=4000, watchlist=None):
+    """Return currently-running agent-like processes derived from process start/stop events.
+
+    Ledger formats: process.start -> subject = exe name, detail.pid = pid;
+                    process.stop  -> subject = "pid=<pid> <name>".
+    """
+    rows = con.execute(
+        "SELECT seq, ts, type, subject, detail FROM "
+        "(SELECT * FROM events ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
+        (scan,),
+    ).fetchall()
+    running = {}
+    for seq, ts, typ, subject, detail in rows:
+        try:
+            d = json.loads(detail)
+        except Exception:
+            d = {}
+        pid = d.get("pid")
+        if pid is None and subject.startswith("pid="):
+            pid = subject.split()[0][3:]
+        pid = str(pid)
+        if typ == "process.start":
+            exe = subject[4:].strip() if subject.startswith("pid=") else subject.strip()
+            cmdline = str(d.get("cmdline", ""))
+            blob = (exe + " " + cmdline).lower()
+            if any(m in blob for m in AGENT_MARKERS):
+                reg = next((r for r in AGENT_REGISTRY if any(m in blob for m in r["markers"])),
+                           {"name": exe.replace(".exe", ""), "cat": "other"})
+                running[pid] = {"pid": pid, "exe": exe, "cmdline": cmdline[:140],
+                                "started": ts[:19].replace("T", " "),
+                                "name": reg["name"], "cat": reg["cat"]}
+        elif typ == "process.stop":
+            running.pop(pid, None)
+    agents = sorted(running.values(), key=lambda a: a["started"], reverse=True)[:8]
+    if watchlist:
+        wl = [w.lower() for w in watchlist]
+        agents = [a for a in agents
+                  if any(w in a["name"].lower() or w in a["exe"].lower() for w in wl)]
+    return agents
+
+
+def render_rows(rows):
+    """Turn ledger rows (seq, ts, type, subject, detail) into API event dicts."""
+    events = []
+    for seq, ts, typ, subject, detail in rows:
+        try:
+            d = json.loads(detail)
+        except Exception:
+            d = {}
+        rule = bc_agent.RULES.get(typ)
+        line = rule(subject, d) if rule else f"{typ}: {subject}"
+        events.append({"seq": seq, "ts": ts[:19].replace("T", " "),
+                       "type": typ, "subject": subject, "line": line})
+    return events
+
+
+def query_rows(con, minutes=None, seq_start=None, seq_end=None, limit=600):
+    sql = "SELECT seq, ts, type, subject, detail FROM events"
+    args = []
+    if minutes is not None:
+        cutoff = (datetime.now(timezone.utc) - timedelta(minutes=minutes)).isoformat(timespec="seconds")
+        sql += " WHERE ts >= ?"
+        args.append(cutoff)
+    elif seq_start is not None:
+        sql += " WHERE seq >= ? AND seq <= ?"
+        args += [seq_start, seq_end if seq_end is not None else 1 << 60]
+    sql += " ORDER BY seq LIMIT ?"
+    args.append(min(limit, 5000))
+    return con.execute(sql, args).fetchall()
 
 
 def snapshot(since=0, limit=60):
@@ -30,19 +154,14 @@ def snapshot(since=0, limit=60):
             "SELECT seq, ts, type, subject, detail FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
             (since, limit),
         ).fetchall()
-        events = []
-        for seq, ts, typ, subject, detail in rows:
-            d = json.loads(detail)
-            rule = bc_agent.RULES.get(typ)
-            line = rule(subject, d) if rule else f"{typ}: {subject}"
-            events.append({"seq": seq, "ts": ts[:19].replace("T", " "),
-                           "type": typ, "subject": subject, "line": line})
         total, = con.execute("SELECT COUNT(*) FROM events").fetchone()
         max_seq, = con.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()
         by_type = dict(con.execute("SELECT type, COUNT(*) FROM events GROUP BY type"))
         ok, msg = bc_agent.verify_chain(con)
+        wl = load_watchlist()
         return {"latest_seq": max_seq, "total": total, "by_type": by_type,
-                "chain": "OK" if ok else msg, "events": events}
+                "chain": "OK" if ok else msg, "events": render_rows(rows),
+                "agents": detect_agents(con, watchlist=wl), "watchlist": wl}
     finally:
         con.close()
 
@@ -77,6 +196,41 @@ BOARD_HTML = """<!doctype html>
   .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 18px; }
   .kpi .v { font-size:1.7rem; font-weight:700; color:var(--accent); }
   .kpi .k { color:var(--muted); font-size:.82rem; letter-spacing:.06em; text-transform:uppercase; }
+  .agents-label { color:var(--muted); font-size:.78rem; letter-spacing:.1em; text-transform:uppercase; margin:0 0 8px; }
+  .agents { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:10px; margin:0 0 18px; }
+  .acard { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 14px; }
+  .acard.live { border-color:var(--accent); }
+  .acard .nm { font-weight:700; font-size:1.02rem; }
+  .acard.live .nm { color:var(--accent); }
+  .acard .meta { color:var(--dim); font-size:.78rem; font-family:ui-monospace,Consolas,monospace; margin-top:2px; }
+  .acard .cmd { color:var(--muted); font-size:.76rem; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .acard.sel { outline:2px solid var(--accent); cursor:pointer; }
+  .cat { color:var(--dim); font-size:.66rem; border:1px solid var(--line); border-radius:999px;
+         padding:1px 8px; text-transform:uppercase; letter-spacing:.06em; vertical-align:2px; }
+  .toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px; }
+  .searchbox { position:relative; }
+  .searchbox input { font:inherit; font-size:.9rem; background:var(--card); color:var(--text);
+                     border:1px solid var(--line); border-radius:8px; padding:7px 12px; width:280px; }
+  .searchbox input:focus { outline:none; border-color:var(--accent); }
+  .sugg { position:absolute; z-index:5; top:100%; left:0; right:0; background:var(--card);
+          border:1px solid var(--line); border-radius:8px; margin-top:4px; max-height:250px;
+          overflow:auto; display:none; }
+  .sugg div { padding:8px 12px; cursor:pointer; display:flex; gap:8px; align-items:baseline; }
+  .sugg div:hover { background:#1c273b; }
+  .sugg .cat { margin-left:auto; }
+  .chips { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .chip { display:inline-flex; align-items:center; gap:6px; background:var(--card);
+          border:1px solid var(--line); border-radius:999px; padding:4px 12px; font-size:.85rem;
+          cursor:pointer; }
+  .chip.on { border-color:var(--accent); color:var(--accent); }
+  .chip .x { cursor:pointer; color:var(--dim); font-weight:700; }
+  .chip .x:hover { color:#e5484d; }
+  .btn { font:inherit; font-size:.85rem; color:var(--text); background:var(--card);
+         border:1px solid var(--line); border-radius:8px; padding:6px 14px; cursor:pointer; }
+  .btn:hover { border-color:var(--accent); color:var(--accent); }
+  .replaybar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px;
+               color:var(--muted); font-size:.85rem; }
+  .row.hide { display:none; }
   .feed { background:var(--card); border:1px solid var(--line); border-radius:12px;
           padding:10px 0; max-height:calc(100vh - 260px); overflow:auto; }
   .row { display:flex; gap:14px; padding:9px 20px; border-bottom:1px solid #1c273b;
@@ -108,49 +262,192 @@ BOARD_HTML = """<!doctype html>
     <div class="kpi"><div class="v" id="k-clip">0</div><div class="k">Clipboard writes</div></div>
     <div class="kpi"><div class="v" id="k-chain">OK</div><div class="k">SHA-256 chain</div></div>
   </div>
+  <p class="agents-label" id="agents-label">Active agents</p>
+  <div class="agents" id="agents"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
+  <div class="toolbar">
+    <div class="searchbox">
+      <input id="q" type="search" placeholder="Search registered agents (name or category)…" autocomplete="off">
+      <div class="sugg" id="sugg"></div>
+    </div>
+    <div class="chips" id="watch"></div>
+  </div>
+  <div class="replaybar">
+    <button class="btn" id="btn-replay">&#9654; Replay last hour</button>
+    <button class="btn" id="btn-live" style="display:none">&#10074;&#10074; Back to live</button>
+    <span id="replay-status"></span>
+    <span style="margin-left:auto">Export ledger:</span>
+    <button class="btn" id="btn-csv">CSV (1h)</button>
+    <button class="btn" id="btn-json">JSON (1h)</button>
+  </div>
   <div class="feed" id="feed"><div class="empty">Waiting for local agent activity…</div></div>
   <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
 </main>
 <canvas id="stage" width="1280" height="720"></canvas>
 <script>
-let since = 0, frozen = false;
+let since = 0, frozen = false, latestSeq = 0;
 const feed = document.getElementById('feed');
 const rowsBuf = [];
 const stats = { total: 0, proc: 0, clip: 0, chain: 'OK' };
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+/* ---------- Registry search + monitor watchlist (add/remove which agents to play) ---------- */
+let registry = [], watchlist = [], selAgent = null;
+function pushRow(e) {
+  rowsBuf.push(e);
+  const row = document.createElement('div'); row.className = 'row';
+  row.dataset.subj = ((e.subject || '') + ' ' + (e.line || '')).toLowerCase();
+  if (selAgent && !row.dataset.subj.includes(selAgent.toLowerCase())) row.classList.add('hide');
+  row.innerHTML = '<span class="ts">' + esc(e.ts) + '</span>' +
+                  '<span class="tag">' + esc(e.type) + '</span>' +
+                  '<span class="msg">' + esc(e.line) + '</span>' +
+                  '<span class="seq">#seq ' + e.seq + '</span>';
+  feed.appendChild(row);
+  return row;
+}
+function applyFilter() {
+  const t = selAgent ? selAgent.toLowerCase() : null;
+  for (const row of feed.querySelectorAll('.row'))
+    row.classList.toggle('hide', !!t && !row.dataset.subj.includes(t));
+}
+async function postWatch(body) {
+  const r = await fetch('/api/watchlist', {method:'POST', headers:{'content-type':'application/json'},
+                                          body: JSON.stringify(body)});
+  const d = await r.json();
+  watchlist = d.watchlist || [];
+  renderWatch();
+}
+function renderWatch() {
+  const box = document.getElementById('watch');
+  box.innerHTML = '';
+  const all = document.createElement('span');
+  all.className = 'chip' + (watchlist.length ? '' : ' on');
+  all.textContent = 'All agents';
+  all.title = 'Monitor every detected agent';
+  all.onclick = () => postWatch({clear: true});
+  box.appendChild(all);
+  for (const w of watchlist) {
+    const c = document.createElement('span');
+    c.className = 'chip on';
+    c.innerHTML = esc(w) + ' <span class="x" title="Stop monitoring">&times;</span>';
+    c.querySelector('.x').onclick = ev => { ev.stopPropagation(); postWatch({remove: w}); };
+    box.appendChild(c);
+  }
+}
+const q = document.getElementById('q'), sugg = document.getElementById('sugg');
+q.addEventListener('input', () => {
+  const t = q.value.trim().toLowerCase();
+  if (!t) { sugg.style.display = 'none'; return; }
+  const hits = registry.filter(r =>
+    r.name.toLowerCase().includes(t) || r.cat.includes(t) ||
+    r.markers.some(m => m.includes(t))).slice(0, 8);
+  sugg.innerHTML = '';
+  hits.forEach(r => {
+    const d = document.createElement('div');
+    d.innerHTML = '<b>' + esc(r.name) + '</b><span class="cat">' + esc(r.cat) + '</span>';
+    d.onclick = () => { postWatch({add: r.name}); q.value = ''; sugg.style.display = 'none'; };
+    sugg.appendChild(d);
+  });
+  sugg.style.display = hits.length ? 'block' : 'none';
+});
+document.addEventListener('click', e => {
+  if (!e.target.closest('.searchbox')) sugg.style.display = 'none';
+});
+(async () => {
+  try {
+    const d = await (await fetch('/api/meta', {cache:'no-store'})).json();
+    registry = d.registry || []; watchlist = d.watchlist || [];
+    renderWatch();
+  } catch (e) {}
+})();
 async function tick() {
   if (frozen) return;
   try {
     const r = await fetch('/api/events?since=' + since + '&limit=80', {cache:'no-store'});
     const d = await r.json();
-    since = d.latest_seq;
+    since = d.latest_seq; latestSeq = d.latest_seq;
     stats.total = d.total;
     stats.proc = d.by_type['process.start'] || 0;
     stats.clip = d.by_type['clipboard.write'] || 0;
     stats.chain = d.chain;
+    window.__agents = d.agents || [];
     document.getElementById('k-total').textContent = d.total;
     document.getElementById('k-proc').textContent = stats.proc;
     document.getElementById('k-clip').textContent = stats.clip;
     document.getElementById('k-chain').textContent = d.chain;
+    const agents = d.agents || [];
+    const box = document.getElementById('agents');
+    document.getElementById('agents-label').textContent =
+      'Active agents' + (agents.length ? ' (' + agents.length + ')' : '');
+    box.innerHTML = agents.length ? '' : '<div class="empty" style="padding:14px 4px">No agent processes detected</div>';
+    agents.forEach((a, i) => {
+      const card = document.createElement('div');
+      const active = selAgent && a.exe === selAgent;
+      card.className = 'acard' + (i === 0 ? ' live' : '') + (active ? ' sel' : '');
+      card.style.cursor = 'pointer';
+      card.title = 'Click to focus playback on this agent, click again to show all';
+      card.onclick = () => { selAgent = active ? null : a.exe; applyFilter(); };
+      const nm = a.name || a.exe.replace(/\\.exe$/i, '');
+      card.innerHTML = '<div class="nm">' + esc(nm) +
+        (a.cat ? ' <span class="cat">' + esc(a.cat) + '</span>' : '') + '</div>' +
+        '<div class="meta">pid ' + esc(a.pid) + ' · started ' + esc(a.started.slice(11)) + '</div>' +
+        '<div class="cmd" title="' + esc(a.cmdline) + '">' + esc(a.cmdline) + '</div>';
+      box.appendChild(card);
+    });
     if (d.events.length) {
       if (feed.querySelector('.empty')) feed.innerHTML = '';
       for (const e of d.events) {
-        rowsBuf.push(e);
-        const row = document.createElement('div'); row.className = 'row';
-        row.innerHTML = '<span class="ts">' + esc(e.ts) + '</span>' +
-                        '<span class="tag">' + esc(e.type) + '</span>' +
-                        '<span class="msg">' + esc(e.line) + '</span>' +
-                        '<span class="seq">#seq ' + e.seq + '</span>';
-        feed.appendChild(row);
+        const row = pushRow(e);
       }
-      while (rowsBuf.length > 40) rowsBuf.shift();
-      while (feed.children.length > 200) feed.removeChild(feed.firstChild);
+      while (rowsBuf.length > 200) rowsBuf.shift();
+      while (feed.children.length > 400) feed.removeChild(feed.firstChild);
       feed.scrollTop = feed.scrollHeight;
     }
   } catch (e) { frozen = true; }
   setTimeout(tick, 1000);
 }
 tick();
+
+/* ---------- History replay (recordable) + ledger export ---------- */
+let replaying = false;
+const btnReplay = document.getElementById('btn-replay');
+const btnLive = document.getElementById('btn-live');
+const replayStatus = document.getElementById('replay-status');
+btnReplay.addEventListener('click', async () => {
+  if (replaying) return;
+  let d;
+  try { d = await (await fetch('/api/history?minutes=60&limit=600', {cache:'no-store'})).json(); }
+  catch (e) { replayStatus.textContent = 'History unavailable'; return; }
+  const evs = d.events || [];
+  if (!evs.length) { replayStatus.textContent = 'No events in the last hour'; return; }
+  replaying = true; window.__replay = true; frozen = true;
+  btnReplay.style.display = 'none'; btnLive.style.display = '';
+  feed.innerHTML = ''; rowsBuf.length = 0;
+  replayStatus.textContent = 'Replaying ' + evs.length + ' events · ' +
+    evs[0].ts.slice(11, 19) + ' → ' + evs[evs.length - 1].ts.slice(11, 19) + ' UTC';
+  let i = 0;
+  const step = () => {
+    if (!replaying) return;
+    const n = Math.min(i + 8, evs.length);
+    for (; i < n; i++) pushRow(evs[i]);
+    while (rowsBuf.length > 200) rowsBuf.shift();
+    while (feed.children.length > 400) feed.removeChild(feed.firstChild);
+    feed.scrollTop = feed.scrollHeight;
+    if (i < evs.length) setTimeout(step, 120);
+    else replayStatus.textContent += ' — done · press Record to capture the replay';
+  };
+  step();
+});
+btnLive.addEventListener('click', () => {
+  replaying = false; window.__replay = false; frozen = false;
+  btnLive.style.display = 'none'; btnReplay.style.display = '';
+  replayStatus.textContent = '';
+  feed.innerHTML = '<div class="empty">Back to live…</div>';
+  rowsBuf.length = 0; since = latestSeq;
+});
+document.getElementById('btn-csv').addEventListener('click',
+  () => { window.location.href = '/api/export?format=csv&minutes=60'; });
+document.getElementById('btn-json').addEventListener('click',
+  () => { window.location.href = '/api/export?format=json&minutes=60'; });
 
 /* ---------- Recording: deterministic canvas stage -> local .webm (never uploaded) ---------- */
 const cv = document.getElementById('stage');
@@ -195,13 +492,27 @@ function drawStage(recElapsed) {
     ctx.font = '600 13px "Segoe UI", Roboto, sans-serif';
     ctx.fillStyle = '#8fa0b8'; ctx.fillText(k[1], x + 20, 186);
   });
+  // Active agents strip
+  ctx.font = '600 14px "Segoe UI", Roboto, sans-serif';
+  ctx.fillStyle = '#8fa0b8';
+  const agents = (window.__agents && window.__agents.length) ? window.__agents : [];
+  ctx.fillText(agents.length ? 'ACTIVE AGENTS (' + agents.length + ')' : 'ACTIVE AGENTS: none detected', 44, 230);
+  ctx.font = '700 17px "Segoe UI", Roboto, sans-serif';
+  ctx.fillStyle = '#4da3ff';
+  let ax = 250;
+  for (const a of agents.slice(0, 3)) {
+    const label = (a.name || a.exe.replace(/\\.exe$/i, '')) + ' (pid ' + a.pid + ')';
+    if (ax + ctx.measureText(label).width > W - 60) break;
+    ctx.fillText(label, ax, 230);
+    ax += ctx.measureText(label).width + 24;
+  }
   // Feed card
-  ctx.fillStyle = '#161f30'; ctx.fillRect(44, 226, W - 88, H - 226 - 60);
-  ctx.strokeStyle = '#25334d'; ctx.strokeRect(44, 226, W - 88, H - 226 - 60);
+  ctx.fillStyle = '#161f30'; ctx.fillRect(44, 246, W - 88, H - 246 - 60);
+  ctx.strokeStyle = '#25334d'; ctx.strokeRect(44, 246, W - 88, H - 246 - 60);
   const rows = rowsBuf.slice(-12);
   ctx.font = '400 17px ui-monospace, Consolas, monospace';
   rows.forEach((e, i) => {
-    const y = 266 + i * 36;
+    const y = 286 + i * 36;
     ctx.fillStyle = '#5a6a82'; ctx.fillText(String(e.ts), 66, y);
     ctx.fillStyle = '#4da3ff'; ctx.fillText(String(e.type), 262, y);
     ctx.fillStyle = '#e8edf5'; ctx.fillText(String(e.line).slice(0, 76), 470, y);
@@ -223,6 +534,12 @@ function drawStage(recElapsed) {
     ctx.font = '700 17px "Segoe UI", Roboto, sans-serif';
     ctx.fillStyle = '#e5484d';
     ctx.fillText('REC ' + fmtClock(recElapsed), W - 214, 68);
+  }
+  // REPLAY pill
+  if (window.__replay) {
+    ctx.font = '700 15px "Segoe UI", Roboto, sans-serif';
+    ctx.fillStyle = '#f5a524';
+    ctx.fillText('REPLAY', 640, 112);
   }
 }
 setInterval(() => drawStage(recorder && recorder.state === 'recording' ? Date.now() - recStart : 0), 1000 / 30);
@@ -276,18 +593,23 @@ setInterval(() => {
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _send(self, status, body, ctype):
+    def _send(self, status, body, ctype, filename=None):
         data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if filename:
+            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
 
+    def _loopback(self):
+        return self.client_address[0] in ("127.0.0.1", "::1")
+
     def do_GET(self):
-        if self.client_address[0] not in ("127.0.0.1", "::1"):
+        if not self._loopback():
             return self._send(403, "loopback only", "text/plain; charset=utf-8")
         u = urlparse(self.path)
         if u.path == "/":
@@ -300,6 +622,86 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._send(400, '{"error":"bad params"}', "application/json")
             return self._send(200, json.dumps(snapshot(since, limit), ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if u.path == "/api/meta":
+            reg = [{"name": r["name"], "cat": r["cat"], "markers": list(r["markers"])}
+                   for r in AGENT_REGISTRY]
+            return self._send(200, json.dumps({"registry": reg, "watchlist": load_watchlist()},
+                                              ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if u.path == "/api/history":
+            q = parse_qs(u.query)
+            try:
+                minutes = float(q["minutes"][0]) if "minutes" in q else None
+                limit = min(5000, max(1, int(q.get("limit", ["600"])[0])))
+                seq_start = int(q["seq_start"][0]) if "seq_start" in q else None
+                seq_end = int(q["seq_end"][0]) if "seq_end" in q else None
+            except ValueError:
+                return self._send(400, '{"error":"bad params"}', "application/json")
+            con = bc_agent.open_ledger()
+            try:
+                rows = query_rows(con, minutes=minutes, seq_start=seq_start,
+                                  seq_end=seq_end, limit=limit)
+            finally:
+                con.close()
+            return self._send(200, json.dumps({"events": render_rows(rows)},
+                                              ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if u.path == "/api/export":
+            q = parse_qs(u.query)
+            fmt = q.get("format", ["csv"])[0].lower()
+            try:
+                minutes = float(q["minutes"][0]) if "minutes" in q else None
+                limit = min(5000, max(1, int(q.get("limit", ["1000"])[0])))
+            except ValueError:
+                return self._send(400, "bad params", "text/plain; charset=utf-8")
+            con = bc_agent.open_ledger()
+            try:
+                rows = con.execute(
+                    "SELECT seq, ts, type, subject, detail, hash, prev_hash FROM events "
+                    "WHERE ts >= ? ORDER BY seq LIMIT ?",
+                    ((datetime.now(timezone.utc) - timedelta(minutes=minutes or 60))
+                     .isoformat(timespec="seconds"), limit),
+                ).fetchall()
+            finally:
+                con.close()
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+            if fmt == "json":
+                events = [{"seq": s, "ts": t, "type": ty, "subject": su,
+                           "detail": json.loads(dt) if dt else {},
+                           "hash": h, "prev_hash": ph}
+                          for s, t, ty, su, dt, h, ph in rows]
+                return self._send(200, json.dumps({"events": events}, ensure_ascii=False, indent=1),
+                                  "application/json; charset=utf-8",
+                                  filename=f"byteclear-export-{stamp}.json")
+            buf = io.StringIO()
+            w = csv.writer(buf)
+            w.writerow(["seq", "ts", "type", "subject", "detail", "hash", "prev_hash"])
+            for s, t, ty, su, dt, h, ph in rows:
+                w.writerow([s, t, ty, su, dt, h, ph])
+            return self._send(200, buf.getvalue(), "text/csv; charset=utf-8",
+                              filename=f"byteclear-export-{stamp}.csv")
+        return self._send(404, "not found", "text/plain; charset=utf-8")
+
+    def do_POST(self):
+        if not self._loopback():
+            return self._send(403, "loopback only", "text/plain; charset=utf-8")
+        u = urlparse(self.path)
+        if u.path == "/api/watchlist":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except Exception:
+                return self._send(400, '{"error":"bad body"}', "application/json")
+            wl = load_watchlist()
+            add, remove = body.get("add"), body.get("remove")
+            if isinstance(add, str) and 0 < len(add) <= 60 and add not in wl:
+                wl.append(add)
+            if isinstance(remove, str) and remove in wl:
+                wl.remove(remove)
+            if body.get("clear"):
+                wl = []
+            save_watchlist(wl)
+            return self._send(200, json.dumps({"watchlist": wl}, ensure_ascii=False),
                               "application/json; charset=utf-8")
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
