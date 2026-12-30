@@ -1,13 +1,24 @@
-# ByteClear Ledger v0.1 — Windows Installation
+# ByteClear Ledger v0.1.5 — Windows Installation
 
 > The observer must be independent of the observed. Local out-of-band capture; raw evidence never leaves this machine.
 
+## Where it installs
+
+Everything lives under `%LOCALAPPDATA%\ByteClear` (type that path into Explorer's address bar, or run `%LOCALAPPDATA%\ByteClear\byteclear.exe status`):
+
+- `byteclear.exe` — the program
+- `ledger.db` — your local ledger
+- `receipts\` — exported receipts
+- Desktop: the installer creates a **ByteClear Live** shortcut
+
+Note: double-clicking `byteclear.exe` directly shows a welcome screen with install paths and quick commands (it is a console program, not a double-click GUI).
+
 ## Install
 
-1. Extract `byteclear-ledger-0.1-win64.zip` (contains `byteclear.exe`, `install.bat`, `uninstall.bat`).
+1. Extract `byteclear-ledger-0.1.5-win64.zip` (contains `byteclear.exe`, `install.bat`, `uninstall.bat`).
 2. Right-click `install.bat` → **Run as administrator**.
    - Admin privileges are used to consume Windows kernel ETW process events (no driver signing required); no kernel driver is installed.
-   - The installer copies `byteclear.exe` to `%LOCALAPPDATA%\ByteClear` and registers the `ByteClearLedger` logon auto-start task (`serve` daemon, restarts the capture window every 300s).
+   - The installer copies `byteclear.exe` to `%LOCALAPPDATA%\ByteClear`, creates a **ByteClear Live** desktop shortcut (opens the live board in your browser), and registers the `ByteClearLedger` logon auto-start task (`serve` daemon, restarts the capture window every 300s).
 
 ## Live activity board (screen share / team discussion)
 

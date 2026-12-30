@@ -42,7 +42,7 @@ assert verify(ev, "shared-secret")
 - Protocol v0.1: https://byteclear.dev/protocol
 - Runnable example + expected output: https://byteclear.dev/examples
 - Full LLM context: https://byteclear.dev/llms-full.txt
-- Download (Windows x64, v0.1.4): https://byteclear.dev/download/v0.1.4
+- Download (Windows x64, v0.1.5): https://byteclear.dev/download/v0.1.5
 - Repository: https://github.com/ByteClearLabs/byteclear-core
 - Contact: hello@byteclear.dev
 - License: MIT

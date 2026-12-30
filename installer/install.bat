@@ -1,5 +1,5 @@
 @echo off
-REM ByteClear Ledger v0.1 - Windows installer (run as Administrator)
+REM ByteClear Ledger v0.1.5 - Windows installer (run as Administrator)
 setlocal
 if not "%~1"=="" goto :args
 net session >nul 2>&1
@@ -20,18 +20,22 @@ REM Logon auto-start (current user, highest run level): serve daemon, restarts c
 set "TASK=ByteClearLedger"
 schtasks /Delete /TN "%TASK%" /F >nul 2>&1
 schtasks /Create /TN "%TASK%" /SC ONLOGON /RL HIGHEST /TR "\"%DEST%\byteclear.exe\" serve" /F >nul
-echo [OK] Installed to %DEST%\byteclear.exe
-echo [OK] Registered logon auto-start task %TASK% (local ledger: %DEST%\ledger.db)
+REM Desktop shortcut: opens the live activity board in your browser
+powershell -NoProfile -Command "$w=New-Object -ComObject WScript.Shell; $s=$w.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\ByteClear Live.lnk'); $s.TargetPath='%DEST%\byteclear.exe'; $s.Arguments='live'; $s.WorkingDirectory='%DEST%'; $s.Save()" >nul 2>&1
 echo.
-echo Common commands:
-echo   "%DEST%\byteclear.exe" status
-echo   "%DEST%\byteclear.exe" timeline --n 20
-echo   "%DEST%\byteclear.exe" receipt
-echo   "%DEST%\byteclear.exe" gate
+echo ============================================================
+echo  ByteClear Ledger installed successfully
+echo ============================================================
+echo  Program      : %DEST%\byteclear.exe
+echo  Local ledger : %DEST%\ledger.db
+echo  Desktop      : "ByteClear Live" shortcut created - double-click
+echo                 to open the live activity board in your browser
+echo  Auto-start   : task %TASK% runs the capture daemon at logon
 echo.
-echo Live activity board (screen share / team discussion): open http://127.0.0.1:8765 in your browser (loopback only)
+echo  Open the board any time: http://127.0.0.1:8765
+echo  Uninstall: run uninstall.bat in this folder
+echo ============================================================
 echo.
-echo Uninstall: run uninstall.bat in this folder
 pause
 exit /b 0
 :args

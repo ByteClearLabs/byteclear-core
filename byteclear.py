@@ -131,8 +131,10 @@ def serve(port=bc_live.DEFAULT_PORT):
 
 
 def live(port=bc_live.DEFAULT_PORT):
-    """Start only the local live activity board (reads existing ledger; does not start capture)."""
+    """Start the local live activity board and open it in the browser (reads existing ledger; no capture)."""
     srv = bc_live.start(port)
+    import webbrowser
+    webbrowser.open(f"http://127.0.0.1:{port}")
     try:
         while True:
             time.sleep(1)
@@ -140,9 +142,38 @@ def live(port=bc_live.DEFAULT_PORT):
         srv.shutdown()
 
 
+WELCOME = """
+============================================================
+ ByteClear Ledger v0.1.5
+============================================================
+ Installed to : {dest}
+ Local ledger : {ledger}
+ Live board   : http://127.0.0.1:8765 (loopback only)
+
+ Run these from a terminal (or use the desktop shortcut):
+   byteclear.exe live              open the live activity board
+   byteclear.exe status            install id, events, chain state
+   byteclear.exe timeline --n 20   deterministic rules timeline
+   byteclear.exe receipt           export a shareable receipt
+   byteclear.exe gate --share      opt-in anonymous usage metrics
+
+ Raw evidence never leaves this machine. Full guide: README.md
+============================================================
+"""
+
+
+def welcome():
+    print(WELCOME.format(dest=DATA_DIR, ledger=bc_agent.LEDGER_DB))
+    try:
+        input("Press Enter to close this window...")
+    except EOFError:
+        pass
+
+
+
 def main():
-    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1")
-    sub = ap.add_subparsers(dest="cmd", required=True)
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.5")
+    sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
     g = sub.add_parser("gate"); g.add_argument("--share", action="store_true",
         help="Explicit opt-in: upload only an anonymous install fingerprint and counts to the anonymous metrics endpoint")
@@ -164,6 +195,9 @@ def main():
     bc.add_argument("--ledger", action="store_true", help="Append observed events to the local hash-chain ledger")
     bc.add_argument("--guide", action="store_true", help="Print local Chrome attach instructions")
     args = ap.parse_args()
+    if not args.cmd:
+        welcome()
+        return
     if args.cmd == "status":
         status()
     elif args.cmd == "gate":
