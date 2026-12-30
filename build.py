@@ -18,6 +18,8 @@ cmd = [
     "--hidden-import", "wmi",
     "--hidden-import", "pythoncom",
     "--hidden-import", "websocket",
+    "--hidden-import", "webview",
+    "--collect-submodules", "webview",
     "--distpath", os.path.join(ROOT, "dist"),
     "--workpath", os.path.join(ROOT, "build"),
     "--specpath", os.path.join(ROOT, "build"),

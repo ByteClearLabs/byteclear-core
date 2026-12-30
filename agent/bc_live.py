@@ -219,6 +219,72 @@ def query_rows(con, minutes=None, seq_start=None, seq_end=None, limit=600):
     return con.execute(sql, args).fetchall()
 
 
+def reconcile_flags(con, scan=4000):
+    """Dual-mode display flags (deterministic, display-layer): SDK self-reports whose
+    subject was never observed by the local side-channel (browser.navigate) become red
+    flags; observations without any matching self-report become yellow flags.
+    The production reconciliation engine (closed source) does deeper matching."""
+    rows = con.execute(
+        "SELECT type, subject FROM "
+        "(SELECT * FROM events ORDER BY seq DESC LIMIT ?)",
+        (scan,),
+    ).fetchall()
+    reported, observed = [], []
+    for typ, subject in rows:
+        if typ == "sdk.self_report" and subject.startswith("http"):
+            reported.append(subject)
+        elif typ == "browser.navigate":
+            observed.append(subject)
+    flags = []
+    base = lambda s: s.split("?")[0].rstrip("/")
+    obs_set = {base(o) for o in observed}
+    rep_set = {base(r) for r in reported}
+    seen = set()
+    for r in reported:
+        if base(r) not in obs_set and base(r) not in seen:
+            seen.add(base(r))
+            flags.append({"kind": "self-report-not-observed", "subject": r, "severity": "red"})
+    for o in observed:
+        if base(o) not in rep_set and base(o) not in seen:
+            seen.add(base(o))
+            flags.append({"kind": "observed-not-reported", "subject": o, "severity": "yellow"})
+    return flags[:12]
+
+
+def ingest_receipts(con, path):
+    """Ingest a ReceiptEmitter JSONL file (signed self-reports) into the ledger.
+
+    Only accepts events with source=sdk and a valid-looking structure; signatures are
+    preserved verbatim (verification needs the emitter's shared secret, held by the owner).
+    """
+    import hashlib
+    imported, skipped = 0, 0
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except Exception:
+                skipped += 1
+                continue
+            if ev.get("source") != "sdk" or not ev.get("type") or not ev.get("subject") \
+                    or not ev.get("sig"):
+                skipped += 1
+                continue
+            bc_agent.append_event(con, {
+                "ts": ev.get("ts") or bc_agent.now_iso(),
+                "type": "sdk.self_report",
+                "subject": str(ev["subject"])[:200],
+                "detail": {"agent": ev.get("detail", {}).get("agent", ""),
+                           "claimed": ev.get("detail", {}).get("claimed", ""),
+                           "sig": ev["sig"], "sdk_id": ev.get("id", "")},
+            })
+            imported += 1
+    return imported, skipped
+
+
 def snapshot(since=0, limit=60):
     """Return incremental events and stats from the local ledger (all from local SQLite)."""
     con = bc_agent.open_ledger()
@@ -234,7 +300,8 @@ def snapshot(since=0, limit=60):
         wl = load_watchlist()
         return {"latest_seq": max_seq, "total": total, "by_type": by_type,
                 "chain": "OK" if ok else msg, "events": render_rows(rows),
-                "agents": detect_agents(con, watchlist=wl), "watchlist": wl}
+                "agents": detect_agents(con, watchlist=wl), "watchlist": wl,
+                "flags": reconcile_flags(con)}
     finally:
         con.close()
 
@@ -304,6 +371,13 @@ BOARD_HTML = """<!doctype html>
   .replaybar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px;
                color:var(--muted); font-size:.85rem; }
   .row.hide { display:none; }
+  .flagbar { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 14px; }
+  .flag { display:inline-flex; align-items:center; gap:8px; background:var(--card);
+          border:1px solid var(--line); border-radius:8px; padding:6px 12px; font-size:.82rem; }
+  .flag.red { border-color:#e5484d; color:#ff8080; }
+  .flag.yellow { border-color:#f5a524; color:#f5a524; }
+  .flag .subj { color:var(--muted); font-family:ui-monospace,Consolas,monospace; font-size:.78rem;
+                max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .feed { background:var(--card); border:1px solid var(--line); border-radius:12px;
           padding:10px 0; max-height:calc(100vh - 260px); overflow:auto; }
   .row { display:flex; gap:14px; padding:9px 20px; border-bottom:1px solid #1c273b;
@@ -335,6 +409,8 @@ BOARD_HTML = """<!doctype html>
     <div class="kpi"><div class="v" id="k-clip">0</div><div class="k">Clipboard writes</div></div>
     <div class="kpi"><div class="v" id="k-chain">OK</div><div class="k">SHA-256 chain</div></div>
   </div>
+  <p class="agents-label" id="flags-label" style="display:none">Dual-mode flags</p>
+  <div class="flagbar" id="flags"></div>
   <p class="agents-label" id="agents-label">Active agents</p>
   <div class="agents" id="agents"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
   <div class="toolbar">
@@ -356,7 +432,7 @@ BOARD_HTML = """<!doctype html>
   </div>
   <p class="hint" id="plan-line" style="margin:0 0 14px; text-align:left"></p>
   <div class="feed" id="feed"><div class="empty">Waiting for local agent activity…</div></div>
-  <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
+  <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="https://byteclear.dev" style="color:#4da3ff">byteclear.dev</a> · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
 </main>
 <canvas id="stage" width="1280" height="720"></canvas>
 <script>
@@ -464,6 +540,13 @@ async function tick() {
     stats.clip = d.by_type['clipboard.write'] || 0;
     stats.chain = d.chain;
     window.__agents = d.agents || [];
+    const flags = d.flags || [];
+    const flagBox = document.getElementById('flags');
+    document.getElementById('flags-label').style.display = flags.length ? '' : 'none';
+    flagBox.innerHTML = flags.map(f =>
+      '<span class="flag ' + esc(f.severity) + '">' +
+      (f.severity === 'red' ? '&#128681; self-report not observed' : '&#9888; observed not reported') +
+      '<span class="subj" title="' + esc(f.subject) + '">' + esc(f.subject) + '</span></span>').join('');
     document.getElementById('k-total').textContent = d.total;
     document.getElementById('k-proc').textContent = stats.proc;
     document.getElementById('k-clip').textContent = stats.clip;
@@ -857,10 +940,42 @@ class LocalServer(ThreadingHTTPServer):
 
 
 def start(port=DEFAULT_PORT):
-    srv = LocalServer(("127.0.0.1", port), Handler)
+    """Bind the loopback board, walking to the next ports if one is occupied
+    (other local dev servers may already use the default port)."""
+    srv = None
+    actual = port
+    for p in range(port, port + 20):
+        try:
+            srv = LocalServer(("127.0.0.1", p), Handler)
+            actual = p
+            break
+        except OSError:
+            continue
+    if srv is None:
+        raise OSError(f"no free port in {port}..{port + 19}")
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"[live] Local live activity board: http://127.0.0.1:{port} (loopback only; raw evidence never leaves this machine)", flush=True)
+    print(f"[live] Local live activity board: http://127.0.0.1:{actual} (loopback only; raw evidence never leaves this machine)", flush=True)
     return srv
+
+
+def present(srv, port_hint=DEFAULT_PORT):
+    """Open the user-facing client for the board: a native window (pywebview /
+    Edge WebView2) when available, otherwise the default browser.
+
+    Must be called on the MAIN thread (pywebview requirement); blocks while the
+    native window is open. Returns (url, native)."""
+    actual = getattr(srv, "server_port", port_hint)
+    url = f"http://127.0.0.1:{actual}"
+    try:
+        import webview  # pywebview → native Edge WebView2 window
+    except Exception:
+        import webbrowser
+        webbrowser.open(url)
+        return url, False
+    webview.create_window("ByteClear · Live Activity", url, width=1320, height=900,
+                          min_size=(900, 620))
+    webview.start()
+    return url, True
 
 
 def main():

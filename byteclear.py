@@ -132,10 +132,16 @@ def serve(port=bc_live.DEFAULT_PORT):
 
 
 def live(port=bc_live.DEFAULT_PORT):
-    """Start the local live activity board and open it in the browser (reads existing ledger; no capture)."""
+    """Start the local live activity board and present it in a native client window
+    (pywebview / WebView2); falls back to the default browser when unavailable.
+    Reads the existing ledger; no capture. Blocks until the window is closed."""
     srv = bc_live.start(port)
-    import webbrowser
-    webbrowser.open(f"http://127.0.0.1:{port}")
+    url, native = bc_live.present(srv)
+    if native:
+        print(f"[live] board at {url} (native window) — closed", flush=True)
+        srv.shutdown()
+        return
+    print(f"[live] board at {url} (browser) — press Ctrl+C to stop", flush=True)
     try:
         while True:
             time.sleep(1)
@@ -145,17 +151,18 @@ def live(port=bc_live.DEFAULT_PORT):
 
 WELCOME = """
 ============================================================
- ByteClear Ledger v0.1.8
+ ByteClear Ledger v0.1.9
 ============================================================
  Installed to : {dest}
  Local ledger : {ledger}
  Live board   : http://127.0.0.1:8765 (loopback only)
 
  Run these from a terminal (or use the desktop shortcut):
-   byteclear.exe live              open the live activity board
+   byteclear.exe live              open the live board (native window)
    byteclear.exe status            install id, events, chain state
    byteclear.exe timeline --n 20   deterministic rules timeline
    byteclear.exe receipt           export a shareable receipt
+   byteclear.exe import-receipts receipts.jsonl   ingest signed SDK self-reports
    byteclear.exe activate --key KEY  organization license (extended replay/export)
    byteclear.exe gate --share      opt-in anonymous usage metrics
 
@@ -176,7 +183,7 @@ def welcome():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.8")
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.9")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
     a = sub.add_parser("activate")
@@ -201,6 +208,9 @@ def main():
     bc.add_argument("--url", default=None)
     bc.add_argument("--ledger", action="store_true", help="Append observed events to the local hash-chain ledger")
     bc.add_argument("--guide", action="store_true", help="Print local Chrome attach instructions")
+    ir = sub.add_parser("import-receipts",
+                        help="Ingest a signed SDK receipts JSONL file into the ledger")
+    ir.add_argument("file", help="Path to receipts JSONL (ReceiptEmitter output)")
     args = ap.parse_args()
     if not args.cmd:
         welcome()
@@ -263,6 +273,14 @@ def main():
             print(f"[cdp] Observed {len(acts)} local Chrome events")
             for a in acts[:20]:
                 print(f"  {a['type']:<9} {a['subject']}")
+    elif args.cmd == "import-receipts":
+        con = bc_agent.open_ledger()
+        try:
+            imported, skipped = bc_live.ingest_receipts(con, args.file)
+        finally:
+            con.close()
+        print(f"Imported {imported} signed self-reports ({skipped} skipped) into the ledger.")
+        print("The live board now reconciles them against observed events (dual-mode flags).")
 
 
 if __name__ == "__main__":
