@@ -936,7 +936,9 @@ class Handler(BaseHTTPRequestHandler):
 
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # NOTE: must stay False on Windows — SO_REUSEADDR would allow double-binding a port
+    # another process already holds, silently serving alongside (or behind) it.
+    allow_reuse_address = False
 
 
 def start(port=DEFAULT_PORT):
