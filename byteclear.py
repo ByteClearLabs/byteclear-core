@@ -9,6 +9,8 @@ import argparse
 import hashlib
 import json
 import os
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -131,10 +133,96 @@ def serve(port=bc_live.DEFAULT_PORT):
         time.sleep(1)
 
 
+def _console_is_fresh():
+    """True when this process owns its console alone (i.e. launched by double-click,
+    not from an existing terminal) — hiding it then is safe."""
+    try:
+        import ctypes
+        arr = (ctypes.c_ulong * 64)()
+        n = ctypes.windll.kernel32.GetConsoleProcessList(arr, 64)
+        return n <= 1
+    except Exception:
+        return False
+
+
+def hide_fresh_console():
+    """Hide the console window for GUI paths when launched by double-click.
+    When run from a real terminal the console is shared and stays visible for CLI output."""
+    if not _console_is_fresh():
+        return
+    try:
+        import ctypes
+        hwnd = ctypes.windll.user32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)
+    except Exception:
+        pass
+
+
+INSTALL_LNK_PS = (
+    "$w=New-Object -ComObject WScript.Shell;"
+    "$s=$w.CreateShortcut([Environment]::GetFolderPath('Desktop')+'\\ByteClear.lnk');"
+    "$s.TargetPath='%s';$s.WorkingDirectory='%s';$s.Save()"
+)
+
+
+def ensure_installed():
+    """First-launch self-install: when running from outside the install dir
+    (e.g. straight from the downloaded zip), copy ourselves into
+    %%LOCALAPPDATA%%\\ByteClear, create a desktop shortcut, and relaunch the
+    installed copy with the GUI. Returns True when ready to run in place."""
+    if not FROZEN:
+        return True
+    target_dir = os.path.join(os.environ.get("LOCALAPPDATA", HERE), "ByteClear")
+    if os.path.abspath(HERE) == os.path.abspath(target_dir):
+        return True
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+        target = os.path.join(target_dir, "byteclear.exe")
+        same = os.path.abspath(sys.executable) == os.path.abspath(target)
+        launched_from = sys.executable
+        if not same:
+            try:
+                shutil.copy2(sys.executable, target)
+                launched_from = target
+            except Exception:
+                # Target busy (previous instance running) or protected — keep
+                # running in place; the copy succeeds on a later clean launch.
+                launched_from = sys.executable
+        # Desktop icon: proper .lnk via PowerShell COM, fallback to a .cmd launcher.
+        desktops = [os.path.join(os.environ.get("USERPROFILE", target_dir), "Desktop"),
+                    os.path.join(os.environ.get("USERPROFILE", target_dir),
+                                 "OneDrive", "Desktop")]
+        lnk = next((os.path.join(d, "ByteClear.lnk") for d in desktops
+                    if os.path.exists(os.path.join(d, "ByteClear.lnk"))), None)
+        if lnk is None:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 INSTALL_LNK_PS % (target, target_dir)],
+                timeout=20, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            lnk = next((os.path.join(d, "ByteClear.lnk") for d in desktops
+                        if os.path.exists(os.path.join(d, "ByteClear.lnk"))), None)
+        if lnk is None and desktops[0]:
+            try:
+                with open(os.path.join(desktops[0], "ByteClear.cmd"), "w",
+                          encoding="ascii") as f:
+                    f.write('@echo off\r\nstart "" /min "%s"\r\n' % target)
+            except Exception:
+                pass  # best effort; the GUI still opens
+        if launched_from == target:
+            subprocess.Popen([target], cwd=target_dir, close_fds=True)
+            return False
+        return True  # continue in place (GUI still opens)
+    except Exception:
+        return True  # fall through to in-place GUI
+
+
 def live(port=bc_live.DEFAULT_PORT):
     """Start the local live activity board and present it in a native client window
     (pywebview / WebView2); falls back to the default browser when unavailable.
     Reads the existing ledger; no capture. Blocks until the window is closed."""
+    hide_fresh_console()
     srv = bc_live.start(port)
     url, native = bc_live.present(srv)
     if native:
@@ -151,7 +239,7 @@ def live(port=bc_live.DEFAULT_PORT):
 
 WELCOME = """
 ============================================================
- ByteClear Ledger v0.1.9
+ ByteClear Ledger v0.2.0
 ============================================================
  Installed to : {dest}
  Local ledger : {ledger}
@@ -183,7 +271,7 @@ def welcome():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.1.9")
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.2.0")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
     a = sub.add_parser("activate")
@@ -213,7 +301,11 @@ def main():
     ir.add_argument("file", help="Path to receipts JSONL (ReceiptEmitter output)")
     args = ap.parse_args()
     if not args.cmd:
-        welcome()
+        # Bare launch (double-click): GUI first, no text console.
+        hide_fresh_console()
+        if not ensure_installed():
+            return  # relaunched from the installed copy
+        live(getattr(args, "port", bc_live.DEFAULT_PORT))
         return
     if args.cmd == "status":
         status()
