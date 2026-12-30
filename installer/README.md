@@ -13,6 +13,8 @@
 
 When the `serve` daemon starts, it also opens a local live activity board: open **http://127.0.0.1:8765** in your browser to project it. It refreshes incrementally every second with current agent activity and the rules timeline, every line anchored to `#seq`. Reads only the local ledger, zero LLM, no cloud; loopback only, unreachable from LAN or the public internet. To start only the board (without capture): `byteclear.exe live --port 8765`.
 
+**Recording**: click **● Record** on the board to record the live view into a local `.webm` video (deterministic canvas stage, `video/webm` via MediaRecorder). Click **■ Stop & save** to save `byteclear-live-recording-<timestamp>.webm` through the browser download dialog. Recording happens entirely in the browser and never leaves this machine — no upload, no cloud, no LLM.
+
 ## Attach to your running Chrome (browser-layer out-of-band capture)
 
 `serve` automatically discovers local Chrome instances with a CDP debugging port and silently attaches read-only; if none is found, run `byteclear.exe browser-connect --guide` for instructions. Chrome 136+ forbids `--remote-debugging-port` on the default user-data-dir, so a dedicated profile is required:

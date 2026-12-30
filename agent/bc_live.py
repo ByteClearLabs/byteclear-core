@@ -1,9 +1,13 @@
 """
-ByteClear local live activity board v0.1 — the first layer of the layered public message ("Watch them work").
+ByteClear local live activity board v0.2 — the first layer of the layered public message ("Watch them work").
 
 Loopback only: raw evidence never leaves this machine, never goes to the cloud, zero LLM.
 Reuses bc_agent.RULES; every line is anchored to a ledger #seq. Open http://127.0.0.1:8765 on a
 shared screen or in team discussions.
+
+Recording: one-click record of the on-screen activity into a local .webm video (deterministic
+canvas stage + MediaRecorder). Recording happens entirely in the browser, stays on this machine,
+and is never uploaded.
 """
 import argparse
 import json
@@ -63,6 +67,12 @@ BOARD_HTML = """<!doctype html>
   .badge { font-size:.78rem; color:var(--accent); border:1px solid var(--accent);
            border-radius:999px; padding:3px 12px; letter-spacing:.08em; }
   .hint { margin-left:auto; color:var(--dim); font-size:.85rem; }
+  #btn-rec { font:inherit; font-size:.85rem; font-weight:600; color:var(--text);
+             background:var(--card); border:1px solid var(--line); border-radius:999px;
+             padding:5px 16px; cursor:pointer; letter-spacing:.04em; }
+  #btn-rec:hover { border-color:var(--accent); color:var(--accent); }
+  #btn-rec.recording { border-color:#e5484d; color:#e5484d; }
+  #rec-status { color:var(--dim); font-size:.8rem; }
   .kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:20px 0 24px; }
   .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 18px; }
   .kpi .v { font-size:1.7rem; font-weight:700; color:var(--accent); }
@@ -78,6 +88,7 @@ BOARD_HTML = """<!doctype html>
   .row .seq { color:var(--dim); font-family:ui-monospace,Consolas,monospace; font-size:.8rem; white-space:nowrap; }
   .empty { color:var(--dim); text-align:center; padding:48px 20px; }
   footer { color:var(--dim); font-size:.82rem; margin-top:16px; }
+  #stage { position:fixed; left:-9999px; top:0; }
   @media (max-width:760px) { .kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
     .row .tag { min-width:0; } .hint { margin-left:0; } }
 </style>
@@ -87,6 +98,8 @@ BOARD_HTML = """<!doctype html>
   <header>
     <h1>Byte<span>Clear</span> · Live Activity</h1>
     <span class="badge">LOCAL ONLY · 127.0.0.1</span>
+    <button id="btn-rec" title="Record the live view to a local .webm video (stays on this machine)">&#9679; Record</button>
+    <span id="rec-status"></span>
     <span class="hint">Raw evidence never leaves this machine · Zero LLM</span>
   </header>
   <div class="kpis">
@@ -96,11 +109,14 @@ BOARD_HTML = """<!doctype html>
     <div class="kpi"><div class="v" id="k-chain">OK</div><div class="k">SHA-256 chain</div></div>
   </div>
   <div class="feed" id="feed"><div class="empty">Waiting for local agent activity…</div></div>
-  <footer>Deterministic rules · every line anchored to ledger #seq · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
+  <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
 </main>
+<canvas id="stage" width="1280" height="720"></canvas>
 <script>
 let since = 0, frozen = false;
 const feed = document.getElementById('feed');
+const rowsBuf = [];
+const stats = { total: 0, proc: 0, clip: 0, chain: 'OK' };
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 async function tick() {
   if (frozen) return;
@@ -108,13 +124,18 @@ async function tick() {
     const r = await fetch('/api/events?since=' + since + '&limit=80', {cache:'no-store'});
     const d = await r.json();
     since = d.latest_seq;
+    stats.total = d.total;
+    stats.proc = d.by_type['process.start'] || 0;
+    stats.clip = d.by_type['clipboard.write'] || 0;
+    stats.chain = d.chain;
     document.getElementById('k-total').textContent = d.total;
-    document.getElementById('k-proc').textContent = d.by_type['process.start'] || 0;
-    document.getElementById('k-clip').textContent = d.by_type['clipboard.write'] || 0;
+    document.getElementById('k-proc').textContent = stats.proc;
+    document.getElementById('k-clip').textContent = stats.clip;
     document.getElementById('k-chain').textContent = d.chain;
     if (d.events.length) {
       if (feed.querySelector('.empty')) feed.innerHTML = '';
       for (const e of d.events) {
+        rowsBuf.push(e);
         const row = document.createElement('div'); row.className = 'row';
         row.innerHTML = '<span class="ts">' + esc(e.ts) + '</span>' +
                         '<span class="tag">' + esc(e.type) + '</span>' +
@@ -122,6 +143,7 @@ async function tick() {
                         '<span class="seq">#seq ' + e.seq + '</span>';
         feed.appendChild(row);
       }
+      while (rowsBuf.length > 40) rowsBuf.shift();
       while (feed.children.length > 200) feed.removeChild(feed.firstChild);
       feed.scrollTop = feed.scrollHeight;
     }
@@ -129,6 +151,125 @@ async function tick() {
   setTimeout(tick, 1000);
 }
 tick();
+
+/* ---------- Recording: deterministic canvas stage -> local .webm (never uploaded) ---------- */
+const cv = document.getElementById('stage');
+const ctx = cv.getContext('2d');
+const btn = document.getElementById('btn-rec');
+const recStatus = document.getElementById('rec-status');
+let recorder = null, recChunks = [], recStart = 0;
+
+function fmtClock(ms) {
+  const s = Math.floor(ms / 1000);
+  return String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
+}
+function drawStage(recElapsed) {
+  const W = cv.width, H = cv.height;
+  ctx.fillStyle = '#0e1420'; ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = '#25334d'; ctx.lineWidth = 2;
+  ctx.strokeRect(1, 1, W - 2, H - 2);
+  // Header
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '700 40px "Segoe UI", Roboto, sans-serif';
+  ctx.fillStyle = '#e8edf5'; ctx.fillText('Byte', 44, 78);
+  ctx.fillStyle = '#4da3ff'; ctx.fillText('Clear', 44 + ctx.measureText('Byte').width, 78);
+  ctx.font = '400 26px "Segoe UI", Roboto, sans-serif';
+  ctx.fillStyle = '#e8edf5'; ctx.fillText('· Live Activity', 44 + ctx.measureText('ByteClear').width + 14, 76);
+  ctx.font = '600 15px "Segoe UI", Roboto, sans-serif';
+  ctx.strokeStyle = '#4da3ff'; ctx.fillStyle = '#4da3ff';
+  ctx.strokeRect(640, 48, 220, 34);
+  ctx.fillText('LOCAL ONLY · 127.0.0.1', 664, 71);
+  ctx.font = '400 15px "Segoe UI", Roboto, sans-serif';
+  ctx.fillStyle = '#5a6a82';
+  ctx.fillText('Raw evidence never leaves this machine · Zero LLM', 900, 70);
+  // KPI cards
+  const kpis = [[String(stats.total), 'EVENTS'], [String(stats.proc), 'PROCESS STARTS'],
+                [String(stats.clip), 'CLIPBOARD WRITES'], [stats.chain, 'SHA-256 CHAIN']];
+  const kw = (W - 88 - 36) / 4;
+  kpis.forEach((k, i) => {
+    const x = 44 + i * (kw + 12);
+    ctx.fillStyle = '#161f30'; ctx.fillRect(x, 108, kw, 96);
+    ctx.strokeStyle = '#25334d'; ctx.strokeRect(x, 108, kw, 96);
+    ctx.font = '700 40px "Segoe UI", Roboto, sans-serif';
+    ctx.fillStyle = '#4da3ff'; ctx.fillText(k[0], x + 20, 156);
+    ctx.font = '600 13px "Segoe UI", Roboto, sans-serif';
+    ctx.fillStyle = '#8fa0b8'; ctx.fillText(k[1], x + 20, 186);
+  });
+  // Feed card
+  ctx.fillStyle = '#161f30'; ctx.fillRect(44, 226, W - 88, H - 226 - 60);
+  ctx.strokeStyle = '#25334d'; ctx.strokeRect(44, 226, W - 88, H - 226 - 60);
+  const rows = rowsBuf.slice(-12);
+  ctx.font = '400 17px ui-monospace, Consolas, monospace';
+  rows.forEach((e, i) => {
+    const y = 266 + i * 36;
+    ctx.fillStyle = '#5a6a82'; ctx.fillText(String(e.ts), 66, y);
+    ctx.fillStyle = '#4da3ff'; ctx.fillText(String(e.type), 262, y);
+    ctx.fillStyle = '#e8edf5'; ctx.fillText(String(e.line).slice(0, 76), 470, y);
+    ctx.fillStyle = '#5a6a82'; ctx.fillText('#seq ' + e.seq, W - 160, y);
+  });
+  if (!rows.length) {
+    ctx.fillStyle = '#5a6a82';
+    ctx.font = '400 19px "Segoe UI", Roboto, sans-serif';
+    ctx.fillText('Waiting for local agent activity…', 76, 320);
+  }
+  // Footer
+  ctx.font = '400 14px "Segoe UI", Roboto, sans-serif';
+  ctx.fillStyle = '#5a6a82';
+  ctx.fillText('Deterministic rules · every line anchored to ledger #seq', 44, H - 28);
+  // REC pill
+  if (recorder && recorder.state === 'recording') {
+    ctx.fillStyle = '#e5484d';
+    ctx.beginPath(); ctx.arc(W - 232, 62, 9, 0, Math.PI * 2); ctx.fill();
+    ctx.font = '700 17px "Segoe UI", Roboto, sans-serif';
+    ctx.fillStyle = '#e5484d';
+    ctx.fillText('REC ' + fmtClock(recElapsed), W - 214, 68);
+  }
+}
+setInterval(() => drawStage(recorder && recorder.state === 'recording' ? Date.now() - recStart : 0), 1000 / 30);
+
+function pickMime() {
+  return ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
+    .find(m => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
+}
+function startRec() {
+  if (recorder && recorder.state === 'recording') return false;
+  const mime = pickMime();
+  if (!mime) { recStatus.textContent = 'MediaRecorder not supported in this browser'; return false; }
+  const stream = cv.captureStream(30);
+  recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 4000000 });
+  recChunks = [];
+  recorder.ondataavailable = e => { if (e.data.size) recChunks.push(e.data); };
+  recorder.onstop = () => {
+    const blob = new Blob(recChunks, { type: 'video/webm' });
+    const name = 'byteclear-live-recording-' +
+      new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19) + '.webm';
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    window.__lastRecording = { size: blob.size, name: name };
+    recStatus.textContent = 'Saved ' + name + ' (' + (blob.size / 1024).toFixed(0) + ' KB, local only)';
+    btn.classList.remove('recording');
+    btn.innerHTML = '&#9679; Record';
+    recorder = null;
+  };
+  recorder.start(1000);
+  recStart = Date.now();
+  btn.classList.add('recording');
+  btn.innerHTML = '&#9632; Stop &amp; save';
+  recStatus.textContent = '';
+  return true;
+}
+function stopRec() {
+  if (recorder && recorder.state === 'recording') { recorder.stop(); return true; }
+  return false;
+}
+btn.addEventListener('click', () => {
+  if (recorder && recorder.state === 'recording') stopRec(); else startRec();
+});
+setInterval(() => {
+  if (recorder && recorder.state === 'recording')
+    btn.innerHTML = '&#9632; Stop &amp; save (' + fmtClock(Date.now() - recStart) + ')';
+}, 500);
 </script>
 </body>
 </html>"""
