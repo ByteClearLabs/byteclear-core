@@ -812,6 +812,132 @@ setInterval(() => {
 </html>"""
 
 
+# ---- Local MCP server (streamable HTTP over JSON-RPC 2.0 at /mcp) ----
+# Real tools over the live ledger: recent events, dual-mode flags, watchlist,
+# license status, windowed CSV export. Loopback only; raw evidence stays local.
+
+MCP_SERVER_INFO = {
+    "name": "byteclear-local-ledger",
+    "title": "ByteClear — local agent action ledger",
+    "version": "0.2.2",
+}
+
+MCP_TOOLS = [
+    {"name": "list_recent_events",
+     "description": "Recent ledger events (process/clipboard/file/browser activity), newest first.",
+     "inputSchema": {"type": "object",
+                     "properties": {"limit": {"type": "integer", "description": "1-200, default 30"}},
+                     "additionalProperties": False}},
+    {"name": "get_flags",
+     "description": "Dual-mode audit flags: SDK self-reports vs independently observed events (red=not observed, yellow=not reported).",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "watchlist_add",
+     "description": "Add an agent name to the live-board watchlist.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "maxLength": 60}},
+                     "required": ["name"], "additionalProperties": False}},
+    {"name": "watchlist_remove",
+     "description": "Remove an agent name from the live-board watchlist.",
+     "inputSchema": {"type": "object", "properties": {"name": {"type": "string", "maxLength": 60}},
+                     "required": ["name"], "additionalProperties": False}},
+    {"name": "license_status",
+     "description": "License state and replay/export window limits (free beta window = 30 minutes).",
+     "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    {"name": "export_window_csv",
+     "description": "Export ledger events of the last N minutes as CSV text (free window = 30 minutes unless licensed).",
+     "inputSchema": {"type": "object",
+                     "properties": {"minutes": {"type": "integer", "description": "1-1440, default 30"}},
+                     "additionalProperties": False}},
+]
+
+
+def mcp_call_tool(name, args):
+    args = args if isinstance(args, dict) else {}
+    if name == "list_recent_events":
+        limit = min(200, max(1, int(args.get("limit") or 30)))
+        con = bc_agent.open_ledger()
+        try:
+            rows = query_rows(con, minutes=None, limit=limit)
+            return json.dumps({"events": render_rows(rows)}, ensure_ascii=False)
+        finally:
+            con.close()
+    if name == "get_flags":
+        con = bc_agent.open_ledger()
+        try:
+            return json.dumps({"flags": reconcile_flags(con)}, ensure_ascii=False)
+        finally:
+            con.close()
+    if name == "watchlist_add":
+        nm = str(args.get("name") or "").strip()[:60]
+        wl = load_watchlist()
+        if nm and nm not in wl:
+            wl.append(nm)
+            save_watchlist(wl)
+        return json.dumps({"watchlist": wl}, ensure_ascii=False)
+    if name == "watchlist_remove":
+        nm = str(args.get("name") or "").strip()[:60]
+        wl = load_watchlist()
+        if nm in wl:
+            wl.remove(nm)
+            save_watchlist(wl)
+        return json.dumps({"watchlist": wl}, ensure_ascii=False)
+    if name == "license_status":
+        st = license_state()
+        st.update({"free_window_minutes": FREE_WINDOW_MIN,
+                   "max_window_minutes": LICENSED_WINDOW_MIN})
+        return json.dumps(st, ensure_ascii=False)
+    if name == "export_window_csv":
+        minutes = float(args.get("minutes") or FREE_WINDOW_MIN)
+        if minutes > max_window_min():
+            return json.dumps({"error": "windows beyond " + str(FREE_WINDOW_MIN) +
+                               " minutes are free during beta — email " + LICENSE_CONTACT +
+                               " for a license key"}, ensure_ascii=False)
+        con = bc_agent.open_ledger()
+        try:
+            rows = con.execute(
+                "SELECT seq, ts, type, subject, detail, hash, prev_hash FROM events "
+                "WHERE ts >= ? ORDER BY seq LIMIT 5000",
+                ((datetime.now(timezone.utc) - timedelta(minutes=minutes))
+                 .isoformat(timespec="seconds"),),
+            ).fetchall()
+        finally:
+            con.close()
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["seq", "ts", "type", "subject", "detail", "hash", "prev_hash"])
+        for s, t, ty, su, dt, h, ph in rows:
+            w.writerow([s, t, ty, su, dt, h, ph])
+        return buf.getvalue()
+    return json.dumps({"error": "unknown tool"}, ensure_ascii=False)
+
+
+def mcp_handle(body):
+    """Handle one JSON-RPC 2.0 MCP request dict; returns (status, payload_dict)."""
+    id_ = body.get("id")
+    method = str(body.get("method") or "")
+    params = body.get("params") or {}
+    if method == "initialize":
+        proto = str(params.get("protocolVersion") or "")
+        if proto not in ("2025-06-18", "2025-03-26", "2024-11-05"):
+            proto = "2025-06-18"
+        return 200, {"jsonrpc": "2.0", "id": id_, "result": {
+            "protocolVersion": proto, "capabilities": {"tools": {}},
+            "serverInfo": MCP_SERVER_INFO}}
+    if method.startswith("notifications/"):
+        return 202, {}
+    if method == "ping":
+        return 200, {"jsonrpc": "2.0", "id": id_, "result": {}}
+    if method == "tools/list":
+        return 200, {"jsonrpc": "2.0", "id": id_, "result": {"tools": MCP_TOOLS}}
+    if method == "tools/call":
+        name = str(params.get("name") or "")
+        if name not in {t["name"] for t in MCP_TOOLS}:
+            return 400, {"jsonrpc": "2.0", "id": id_, "error": {"code": -32602, "message": "Unknown tool: " + name}}
+        text = mcp_call_tool(name, params.get("arguments"))
+        return 200, {"jsonrpc": "2.0", "id": id_, "result": {
+            "content": [{"type": "text", "text": text}], "isError": False}}
+    return 400, {"jsonrpc": "2.0", "id": id_, "error": {"code": -32601, "message": "Method not found: " + method}}
+
+
 class Handler(BaseHTTPRequestHandler):
     def _send(self, status, body, ctype, filename=None):
         data = body.encode("utf-8") if isinstance(body, str) else body
@@ -834,6 +960,12 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         if u.path == "/":
             return self._send(200, BOARD_HTML, "text/html; charset=utf-8")
+        if u.path == "/mcp":
+            return self._send(200, json.dumps(
+                {"server": MCP_SERVER_INFO, "transport": "streamable-http",
+                 "endpoint": f"http://127.0.0.1:{getattr(self.server, 'server_port', DEFAULT_PORT)}/mcp",
+                 "hint": "POST JSON-RPC 2.0: initialize, tools/list, tools/call. Loopback only."}),
+                              "application/json; charset=utf-8")
         if u.path == "/api/events":
             q = parse_qs(u.query)
             try:
@@ -929,6 +1061,15 @@ class Handler(BaseHTTPRequestHandler):
         if not self._loopback():
             return self._send(403, "loopback only", "text/plain; charset=utf-8")
         u = urlparse(self.path)
+        if u.path == "/mcp":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except Exception:
+                return self._send(400, '{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}',
+                                  "application/json")
+            status, payload = mcp_handle(body if isinstance(body, dict) else {})
+            return self._send(status, json.dumps(payload, ensure_ascii=False),
+                              "application/json; charset=utf-8")
         if u.path == "/api/watchlist":
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
