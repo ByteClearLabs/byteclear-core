@@ -77,6 +77,31 @@ def save_watchlist(wl):
             json.dump(wl, f, ensure_ascii=False, indent=1)
 
 
+# Custom agent rules: user-declared {"name": label, "marker": keyword} pairs so that
+# ANY third-party agent (no SDK, no vendor cooperation) gets its own dashboard card.
+# User rules win over the built-in registry; matched processes get cat "custom".
+def _custom_path():
+    return os.path.join(bc_agent.DATA_DIR, "live_custom_agents.json")
+
+
+def load_custom_agents():
+    try:
+        with open(_custom_path(), encoding="utf-8") as f:
+            v = json.load(f)
+        if not isinstance(v, list):
+            return []
+        return [{"name": str(r.get("name", ""))[:60], "marker": str(r.get("marker", "")).lower()[:80]}
+                for r in v if isinstance(r, dict) and r.get("name") and r.get("marker")]
+    except Exception:
+        return []
+
+
+def save_custom_agents(rules):
+    with _wl_lock:
+        with open(_custom_path(), "w", encoding="utf-8") as f:
+            json.dump(rules, f, ensure_ascii=False, indent=1)
+
+
 # ---------- Replay/export window licensing ----------
 # Free: 30-minute replay/export window. Extended windows are free during the beta:
 # users email hello@byteclear.dev and we issue a license key from /admin; the key is
@@ -149,12 +174,17 @@ def max_window_min():
     return LICENSED_WINDOW_MIN if license_state().get("licensed") else FREE_WINDOW_MIN
 
 
-def detect_agents(con, scan=4000, watchlist=None):
+def detect_agents(con, scan=4000, watchlist=None, custom=None):
     """Return currently-running agent-like processes derived from process start/stop events.
 
     Ledger formats: process.start -> subject = exe name, detail.pid = pid;
                     process.stop  -> subject = "pid=<pid> <name>".
+    User-declared custom rules (marker keyword -> display name) match first, so any
+    third-party agent can be labeled without vendor cooperation; the built-in
+    registry runs next; processes matching neither are not listed.
     """
+    if custom is None:
+        custom = load_custom_agents()
     rows = con.execute(
         "SELECT seq, ts, type, subject, detail FROM "
         "(SELECT * FROM events ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC",
@@ -174,12 +204,15 @@ def detect_agents(con, scan=4000, watchlist=None):
             exe = subject[4:].strip() if subject.startswith("pid=") else subject.strip()
             cmdline = str(d.get("cmdline", ""))
             blob = (exe + " " + cmdline).lower()
-            if any(m in blob for m in AGENT_MARKERS):
-                reg = next((r for r in AGENT_REGISTRY if any(m in blob for m in r["markers"])),
-                           {"name": exe.replace(".exe", ""), "cat": "other"})
-                running[pid] = {"pid": pid, "exe": exe, "cmdline": cmdline[:140],
-                                "started": ts[:19].replace("T", " "),
-                                "name": reg["name"], "cat": reg["cat"]}
+            reg = next(({"name": c["name"], "cat": "custom"} for c in custom
+                        if c["marker"] and c["marker"] in blob), None)
+            if reg is None:
+                reg = next((r for r in AGENT_REGISTRY if any(m in blob for m in r["markers"])), None)
+            if reg is None:
+                continue
+            running[pid] = {"pid": pid, "exe": exe, "cmdline": cmdline[:140],
+                            "started": ts[:19].replace("T", " "),
+                            "name": reg["name"], "cat": reg["cat"]}
         elif typ == "process.stop":
             running.pop(pid, None)
     agents = sorted(running.values(), key=lambda a: a["started"], reverse=True)[:8]
@@ -393,6 +426,24 @@ BOARD_HTML = """<!doctype html>
   .row .msg { flex:1; }
   .row .seq { color:var(--dim); font-family:ui-monospace,Consolas,monospace; font-size:.8rem; white-space:nowrap; }
   .empty { color:var(--dim); text-align:center; padding:48px 20px; }
+  #overlay { position:fixed; inset:0; display:none; align-items:center; justify-content:center;
+             background:rgba(4,8,14,.62); z-index:50; }
+  #overlay.open { display:flex; }
+  .modal { background:var(--card); border:1px solid var(--line); border-radius:12px;
+           max-width:660px; width:92%; max-height:86vh; overflow:auto; padding:22px 26px; }
+  .modal h3 { margin:0 0 6px; }
+  .modal .sub { color:var(--muted); font-size:.9rem; margin:0 0 6px; }
+  .modal .opt { border:1px solid var(--line); border-radius:10px; padding:14px 16px; margin:12px 0; }
+  .modal .opt b { display:block; margin-bottom:4px; }
+  .modal .opt p { color:var(--muted); font-size:.88rem; margin:4px 0 10px; }
+  .modal .opt p.cap { color:var(--dim); font-size:.78rem; }
+  .modal input { font:inherit; font-size:.9rem; background:var(--bg); color:var(--text);
+                 border:1px solid var(--line); border-radius:8px; padding:7px 10px;
+                 margin:0 8px 8px 0; width:200px; }
+  .modal input:focus { outline:none; border-color:var(--accent); }
+  .modal pre { font-size:.8rem; margin:8px 0; }
+  .modal .close { float:right; cursor:pointer; color:var(--dim); font-size:1.3rem; line-height:1; }
+  .modal .close:hover { color:var(--text); }
   footer { color:var(--dim); font-size:.82rem; margin-top:16px; }
   #stage { position:fixed; left:-9999px; top:0; }
   @media (max-width:760px) { .kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
@@ -425,10 +476,12 @@ BOARD_HTML = """<!doctype html>
       <div class="sugg" id="sugg"></div>
     </div>
     <div class="chips" id="watch"></div>
+    <button class="btn" id="btn-custom" title="Watch any third-party agent: declare a process-name keyword and it gets its own card. No SDK or vendor cooperation needed.">+ Custom agent</button>
+    <div class="chips" id="customs"></div>
   </div>
   <div class="toolbar" id="sensor-bar">
     <div class="chips" id="sensors"></div>
-    <button class="btn" id="btn-sensor" title="Watch a LAN machine running 'byteclear.exe sensor --token …'">+ Sensor</button>
+    <button class="btn" id="btn-sensor" title="Add a monitoring source: this machine, a LAN machine, or a cloud LLM">+ Add source</button>
     <span class="hint" id="sensor-hint"></span>
   </div>
   <div class="replaybar">
@@ -446,6 +499,47 @@ BOARD_HTML = """<!doctype html>
   <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="https://byteclear.dev" style="color:#4da3ff">byteclear.dev</a> · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
 </main>
 <canvas id="stage" width="1280" height="720"></canvas>
+<div id="overlay">
+  <div class="modal">
+    <span class="close" id="add-close" title="Close">&times;</span>
+    <h3>Add a monitoring source</h3>
+    <p class="sub">ByteClear watches where agents <b>act</b> — pick where your agents run.</p>
+
+    <div class="opt">
+      <b>1 · This machine</b>
+      <p>Always on. The dashboard reads this machine's local ledger directly — every desktop
+      or CLI agent (Claude Code, ChatGPT desktop, Cursor…) and every browser-run agent is
+      observed automatically, no setup, no vendor cooperation.</p>
+      <button class="btn" id="opt-local">Watch this machine</button>
+    </div>
+
+    <div class="opt">
+      <b>2 · Another machine in your LAN (hosting an LLM service)</b>
+      <p>For Ollama / vLLM or any agent stack on a second box: run ByteClear in sensor mode
+      on that machine, then connect here. Read-only and token-gated; that machine's raw
+      ledger stays on that machine.</p>
+      <pre>byteclear.exe sensor --token choose-a-long-secret</pre>
+      <input id="lan-name" placeholder="Name (e.g. gpu-box)">
+      <input id="lan-url" placeholder="http://192.168.1.23:8765">
+      <input id="lan-token" placeholder="Sensor token">
+      <button class="btn" id="lan-go">Watch it</button>
+      <p class="cap">The first source is free; additional LAN machines are an organization
+      feature — free during beta (hello@byteclear.dev).</p>
+    </div>
+
+    <div class="opt">
+      <b>3 · A cloud LLM</b>
+      <p>Cloud models are monitored through where they <b>act</b>:</p>
+      <p><b>Agent on this machine calling a cloud API</b> — automatic, nothing to add:
+      the API calls originate from a local process we already observe. Use
+      “+ Custom agent” above to give it a proper name.</p>
+      <p><b>Agent in your browser</b> — automatic via read-only Chrome attach.</p>
+      <p><b>Agent running entirely in the cloud</b> — not observable from your machines;
+      it needs the vendor to emit signed receipts via our open protocol.
+      <a href="https://byteclear.dev/coverage" target="_blank">Coverage details</a></p>
+    </div>
+  </div>
+</div>
 <script>
 let since = 0, frozen = false, latestSeq = 0;
 const feed = document.getElementById('feed');
@@ -541,6 +635,37 @@ document.addEventListener('click', e => {
   if (!e.target.closest('.searchbox')) sugg.style.display = 'none';
 });
 
+/* ---------- Custom agents: user-declared rules for third-party agents ---------- */
+/* Any agent can be watched without its developer's cooperation: declare a process-name
+   keyword and matching processes get their own card (cat "custom"). Persisted locally. */
+let customs = [];
+async function postCustom(body) {
+  const r = await fetch('/api/custom-agents', {method:'POST', headers:{'content-type':'application/json'},
+                                               body: JSON.stringify(body)});
+  const d = await r.json();
+  customs = d.custom || [];
+  renderCustoms();
+}
+function renderCustoms() {
+  const box = document.getElementById('customs');
+  box.innerHTML = '';
+  for (const c of customs) {
+    const el = document.createElement('span');
+    el.className = 'chip on';
+    el.innerHTML = esc(c.name) + ' <span class="cat" title="matches process name: ' +
+      esc(c.marker) + '">custom</span> <span class="x" title="Remove rule">&times;</span>';
+    el.querySelector('.x').onclick = ev => { ev.stopPropagation(); postCustom({remove: c.name}); };
+    box.appendChild(el);
+  }
+}
+document.getElementById('btn-custom').onclick = () => {
+  const name = (prompt('Display name for the agent (e.g. MyCompany Bot):') || '').trim();
+  if (!name) return;
+  const marker = (prompt('Process-name keyword to match (e.g. mybot or mybot.exe):') || '').trim().toLowerCase();
+  if (!marker) return;
+  postCustom({add: {name: name.slice(0, 60), marker: marker.slice(0, 80)}});
+};
+
 /* ---------- LAN sensors: watch other machines running byteclear.exe sensor ---------- */
 /* Free: this machine only. Additional sensors are an organization feature (license). */
 let sensors = [];
@@ -572,7 +697,7 @@ function renderSensors() {
     box.appendChild(c);
   });
   const btn = document.getElementById('btn-sensor');
-  btn.onclick = addSensor;
+  btn.onclick = openAdd;
 }
 function switchSensor(s) {
   curSensor = s; sensorErr = '';
@@ -588,23 +713,31 @@ function switchSensor(s) {
     ? 'Read-only view pulled from the sensor — its raw ledger stays on that machine' : '';
   renderSensors();
 }
-function addSensor() {
+function openAdd() { document.getElementById('overlay').classList.add('open'); }
+function closeAdd() { document.getElementById('overlay').classList.remove('open'); }
+document.getElementById('add-close').onclick = closeAdd;
+document.getElementById('opt-local').onclick = () => { closeAdd(); switchSensor(null); };
+document.getElementById('lan-go').onclick = () => {
   if (sensors.length >= 1 && !licensed) {
-    alert('Multiple LAN sensors are an organization feature.\\n\\n' +
+    alert('Multiple LAN machines are an organization feature.\\n\\n' +
           'During the beta this is free: email hello@byteclear.dev for a license key, then\\n' +
           '  byteclear.exe activate --key KEY');
     return;
   }
-  const name = (prompt('Sensor name (e.g. gpu-box):') || '').trim();
-  if (!name) return;
-  const url = (prompt('Sensor URL (e.g. http://192.168.1.23:8765):') || '').trim();
+  const name = document.getElementById('lan-name').value.trim();
+  const url = document.getElementById('lan-url').value.trim();
+  const token = document.getElementById('lan-token').value.trim();
+  if (!name) { alert('Enter a name for the machine.'); return; }
   if (url.slice(0, 7) !== 'http://' && url.slice(0, 8) !== 'https://') { alert('URL must start with http:// or https://'); return; }
-  const token = (prompt('Sensor token:') || '').trim();
-  if (!token) return;
+  if (!token) { alert('Enter the sensor token.'); return; }
   sensors.push({name: name.slice(0, 40), url: url.replace(/\\/+$/, ''), token: token.slice(0, 80)});
   saveSensors();
+  document.getElementById('lan-name').value = '';
+  document.getElementById('lan-url').value = '';
+  document.getElementById('lan-token').value = '';
+  closeAdd();
   switchSensor(sensors[sensors.length - 1]);
-}
+};
 renderSensors();
 
 (async () => {
@@ -612,6 +745,7 @@ renderSensors();
     const d = await (await fetch('/api/meta', {cache:'no-store'})).json();
     registry = d.registry || []; watchlist = d.watchlist || [];
     renderWatch();
+    customs = d.custom || []; renderCustoms();
     if (d.exposed) document.querySelector('.badge').textContent = 'LAN SENSOR · 0.0.0.0';
   } catch (e) {}
   try {
@@ -1084,6 +1218,7 @@ class Handler(BaseHTTPRequestHandler):
             reg = [{"name": r["name"], "cat": r["cat"], "markers": list(r["markers"])}
                    for r in AGENT_REGISTRY]
             return self._send(200, json.dumps({"registry": reg, "watchlist": load_watchlist(),
+                                               "custom": load_custom_agents(),
                                                "exposed": bool(getattr(self.server, "exposed", False))},
                                               ensure_ascii=False),
                               "application/json; charset=utf-8")
@@ -1194,6 +1329,27 @@ class Handler(BaseHTTPRequestHandler):
                 wl = []
             save_watchlist(wl)
             return self._send(200, json.dumps({"watchlist": wl}, ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if u.path == "/api/custom-agents":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except Exception:
+                return self._send(400, '{"error":"bad body"}', "application/json")
+            rules = load_custom_agents()
+            add = body.get("add")
+            if isinstance(add, dict):
+                name = str(add.get("name") or "").strip()
+                marker = str(add.get("marker") or "").strip().lower()
+                if (name and marker and len(name) <= 60 and len(marker) <= 80
+                        and not any(r.get("marker") == marker for r in rules)):
+                    rules.append({"name": name, "marker": marker})
+            rem = body.get("remove")
+            if isinstance(rem, str):
+                rules = [r for r in rules if r.get("name") != rem]
+            if body.get("clear"):
+                rules = []
+            save_custom_agents(rules)
+            return self._send(200, json.dumps({"custom": rules}, ensure_ascii=False),
                               "application/json; charset=utf-8")
         if u.path == "/api/license":
             try:
