@@ -382,6 +382,9 @@ BOARD_HTML = """<!doctype html>
   .acard.live .nm { color:var(--accent); }
   .acard .meta { color:var(--dim); font-size:.78rem; font-family:ui-monospace,Consolas,monospace; margin-top:2px; }
   .acard .cmd { color:var(--muted); font-size:.76rem; margin-top:3px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .acard .certmark { color:#7ee787; font-size:.66rem; border:1px solid rgba(126,231,135,.45);
+                     border-radius:999px; padding:1px 8px; letter-spacing:.06em; vertical-align:2px;
+                     cursor:default; }
   .acard.sel { outline:2px solid var(--accent); cursor:pointer; }
   .cat { color:var(--dim); font-size:.66rem; border:1px solid var(--line); border-radius:999px;
          padding:1px 8px; text-transform:uppercase; letter-spacing:.06em; vertical-align:2px; }
@@ -666,6 +669,27 @@ document.getElementById('btn-custom').onclick = () => {
   postCustom({add: {name: name.slice(0, 60), marker: marker.slice(0, 80)}});
 };
 
+/* ---------- Certified agent badge (public directory from byteclear.dev) ---------- */
+/* An agent matching the public certified directory gets a green CERTIFIED mark on its card. */
+let certs = [];
+function isCertified(a) {
+  const nm = String(a.name || '').toLowerCase(), exe = String(a.exe || '').toLowerCase();
+  return certs.some(c =>
+    nm === c.name || (c.slug && nm === c.slug) ||
+    (c.marker && (nm.includes(c.marker) || exe.includes(c.marker))));
+}
+async function loadCerts() {
+  try {
+    const d = await (await fetch('https://byteclear.dev/api/v1/certified', {cache:'no-store'})).json();
+    certs = (d.agents || []).map(a => ({
+      name: String(a.agent || '').toLowerCase(),
+      slug: String(a.slug || '').toLowerCase(),
+      marker: String(a.marker || '').toLowerCase(),
+    }));
+  } catch (e) {}
+}
+loadCerts();
+
 /* ---------- LAN sensors: watch other machines running byteclear.exe sensor ---------- */
 /* Free: this machine only. Additional sensors are an organization feature (license). */
 let sensors = [];
@@ -807,7 +831,9 @@ async function tick() {
       card.title = 'Click to focus playback on this agent, click again to show all';
       card.onclick = () => { selAgent = active ? null : a.exe; applyFilter(); };
       const nm = a.name || a.exe.replace(/\\.exe$/i, '');
+      const certTip = 'Certified by ByteClear: behavior declarations + signed receipts continuously reconciled with independent observation (byteclear.dev/certified)';
       card.innerHTML = '<div class="nm">' + esc(nm) +
+        (isCertified(a) ? ' <span class="certmark" title="' + certTip + '">&#10003; CERTIFIED</span>' : '') +
         (a.cat ? ' <span class="cat">' + esc(a.cat) + '</span>' : '') + '</div>' +
         '<div class="meta">pid ' + esc(a.pid) + ' · started ' + esc(a.started.slice(11)) + '</div>' +
         '<div class="cmd" title="' + esc(a.cmdline) + '">' + esc(a.cmdline) + '</div>';
