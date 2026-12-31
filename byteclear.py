@@ -17,7 +17,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-VERSION = "0.2.6"
+VERSION = "0.2.7"
 UPDATE_ENDPOINT = "https://byteclear.dev/api/v1/version"
 
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -399,6 +399,169 @@ WELCOME = """
 """
 
 
+# ---------- Self-certification: data-driven evidence for the certify pipeline ----------
+# API-first: this CLI is one front-end; the same evidence report can be submitted by the
+# Python SDK (byteclear_sdk.submit_evidence), a CI agent or a vendor cloud integration.
+CERT_API = "https://byteclear.dev"
+
+
+def _exe_sha256(path):
+    if not path:
+        return ""
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError as e:
+        print(f"[certify] cannot read exe ({e}); fingerprint omitted")
+        return ""
+
+
+def _observed_permissions(rows, agent_exe=""):
+    """Map a capture window's ledger events onto the permission catalog.
+
+    Observable today: files, clipboard, child processes, browser (CDP), credentials on
+    disk, autostart/installer traces. Network egress is not observable from the endpoint
+    and stays on the developer's attestation + protocol v0.1 receipts.
+    """
+    obs = set()
+    agent_names = {os.path.basename(agent_exe).lower()} if agent_exe else set()
+    for typ, subj, det in rows:
+        try:
+            d = json.loads(det) if det else {}
+        except Exception:
+            d = {}
+        path = str(d.get("path", "")) + " " + str(d.get("dir", ""))
+        low = (str(subj) + " " + path + " " + str(d.get("cmdline", ""))).lower()
+        if typ == "clipboard.write":
+            obs.add("clipboard")
+        elif typ == "process.start":
+            exe = str(subj).lower()
+            if exe and exe not in agent_names:
+                if exe in ("msiexec.exe",) or "setup" in exe or "installer" in exe:
+                    obs.add("install")
+                if "schtasks" in low or "startup" in low:
+                    obs.add("autostart")
+                if "reg add" in low or "regedit" in low:
+                    obs.add("sys_settings")
+                if not any(x in exe for x in ("python", "node", "conhost", "cmd", "powershell",
+                                              "cmd.exe", "dllhost", "runtime", "werfault")):
+                    obs.add("proc_exec")
+        elif typ == "file.change":
+            if any(s in low for s in ("microsoft/outlook", "thunderbird", "/mail/", ".pst", ".ost")):
+                obs.add("mail")
+            if any(s in low for s in ("chrome/user data", "edge/user data", "firefox/profile",
+                                      "history", "cookies", "login data", "places.sqlite")):
+                obs.add("browser_data")
+            if any(s in low for s in (":/windows", ":/program files", "windows/system32")):
+                obs.add("fs.system")
+            if any(s in low for s in ("desktop", "documents", "downloads")):
+                obs.add("fs.userdocs")
+                if low.endswith((".doc", ".docx", ".pdf", ".txt", ".md", ".xlsx", ".pptx")) or \
+                   any(low.endswith(x) for x in (".doc", ".docx", ".pdf", ".txt", ".md", ".xlsx", ".pptx")):
+                    obs.add("private_docs")
+            if any(s in low for s in ("id_rsa", "id_ed25519", ".ssh", ".aws", ".kube",
+                                      "credential", "token", "apikey", "api_key", ".netrc")):
+                obs.add("credentials")
+        elif typ.startswith("browser."):
+            obs.add("browser_data")
+    return obs
+
+
+def _cert_slugify(s):
+    import re
+    return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:40] or "agent"
+
+
+def _http_json(url, body=None, method=None):
+    import urllib.request
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method or ("POST" if data else "GET"),
+                                 headers={"Content-Type": "application/json",
+                                          "User-Agent": "byteclear-certify/" + VERSION})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.loads(r.read().decode())
+
+
+def cmd_certify(a):
+    import getpass
+    import hmac as hm
+    api = a.api.rstrip("/")
+    agent_exe = os.path.abspath(a.exe) if a.exe else ""
+    declared = {}
+    if a.permissions:
+        declared = {k: bool(v) for k, v in json.loads(a.permissions).items()}
+
+    print(f"[certify] evidence window: exercise your agent NOW ({a.seconds}s) — "
+          f"files, clipboard and child processes are recorded into the local ledger")
+    con = bc_agent.open_ledger()
+    since, = con.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()
+    con.close()
+    bc_agent.capture(a.seconds)
+    con = bc_agent.open_ledger()
+    rows = con.execute("SELECT type, subject, detail FROM events WHERE seq > ? ORDER BY seq",
+                       (since,)).fetchall()
+    con.close()
+
+    observed = _observed_permissions(rows, agent_exe)
+    report = {
+        "agent": a.agent, "vendor": a.vendor, "url": a.url, "marker": a.marker or "",
+        "version": a.version,
+        "exe_sha256": _exe_sha256(agent_exe),
+        "observed_permissions": sorted(observed),
+        "unobservable_permissions": ["net_upload", "net_download", "telemetry"],
+        "declared_permissions": declared,
+        "declares": a.declare or [],
+        "capture": {"seconds": a.seconds, "events": len(rows)},
+        "tool": f"byteclear-certify/{VERSION}",
+        "install_id": install_id()["install_id"][:8],
+    }
+
+    print("\n[certify] permission matrix (declared vs observed):")
+    for k in sorted(set(declared) | observed):
+        dec = "true" if declared.get(k) else "not declared"
+        ob = "OBSERVED" if k in observed else "not observed"
+        warn = "  <-- VIOLATION" if (k in observed and not declared.get(k)) else ""
+        print(f"  {k:<14} declared={dec:<12} observed={ob}{warn}")
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    out = os.path.join(DATA_DIR, f"certify-report-{stamp}.json")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=1)
+    print(f"[certify] report saved: {out}")
+
+    if not a.submit:
+        print("[certify] dry run — re-run with --submit to send this report "
+              "(--token TOKEN, or omit --token to apply first)")
+        return
+
+    token = a.token or getpass.getpass("Certification token (leave empty to apply first): ").strip()
+    slug = _cert_slugify(a.agent)
+    if not token:
+        resp = _http_json(api + "/api/v1/certify/apply", {
+            "agent": a.agent, "vendor": a.vendor, "url": a.url, "contact": a.contact,
+            "marker": a.marker or "", "permissions": declared, "declares": a.declare or [],
+        })
+        token = str(resp.get("token") or "")
+        slug = str(resp.get("slug") or slug)
+        print(f"[certify] applied: slug={slug} no={resp.get('certification_no')} "
+              f"plan={resp.get('plan')}")
+        print("[certify] TOKEN (store it now, shown once): " + token)
+
+    canonical = json.dumps(report, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    sig = hm.new(token.encode(), canonical.encode(), hashlib.sha256).hexdigest()
+    resp = _http_json(api + "/api/v1/certify/evidence",
+                      {"slug": slug, "token": token, "report": report, "sig": sig})
+    print(f"[certify] server decision: status={resp.get('status')} "
+          f"violations={resp.get('violations')}")
+    print("[certify] " + str(resp.get("note") or ""))
+    if resp.get("status") == "certified":
+        print(f"[certify] listed at {api}/certified — the client badge appears automatically.")
+
+
 def welcome():
     print(WELCOME.format(dest=DATA_DIR, ledger=bc_agent.LEDGER_DB, version=VERSION))
     try:
@@ -443,6 +606,24 @@ def main():
     ir = sub.add_parser("import-receipts",
                         help="Ingest a signed SDK receipts JSONL file into the ledger")
     ir.add_argument("file", help="Path to receipts JSONL (ReceiptEmitter output)")
+    ce = sub.add_parser("certify",
+                        help="Self-certification: capture evidence while you exercise your agent, "
+                             "then submit a signed report (data-driven, automated)")
+    ce.add_argument("--agent", required=True, help="Agent display name")
+    ce.add_argument("--vendor", required=True, help="Vendor / developer name")
+    ce.add_argument("--url", required=True, help="Agent homepage or repository URL")
+    ce.add_argument("--contact", default="", help="Contact email (required when applying)")
+    ce.add_argument("--marker", default="", help="Process-name keyword customers can match")
+    ce.add_argument("--version", default="", help="Agent version string")
+    ce.add_argument("--exe", default="", help="Path to the agent binary (SHA-256 fingerprint)")
+    ce.add_argument("--seconds", type=int, default=120, help="Evidence capture window")
+    ce.add_argument("--permissions", default="",
+                    help='Declared permission matrix JSON, e.g. \'{"fs.workspace": true}\'')
+    ce.add_argument("--declare", action="append", default=[],
+                    help="Free-text behavior contract line (repeatable)")
+    ce.add_argument("--submit", action="store_true", help="Submit the signed report to the server")
+    ce.add_argument("--token", default="", help="Certification token (empty = apply first)")
+    ce.add_argument("--api", default=CERT_API, help="ByteClear API base URL")
     args = ap.parse_args()
     if args.cmd == "sensor":
         if len(args.token) < 8:
@@ -484,6 +665,8 @@ def main():
         live(args.port)
     elif args.cmd == "capture":
         bc_agent.capture(args.seconds)
+    elif args.cmd == "certify":
+        cmd_certify(args)
     elif args.cmd == "timeline":
         con = bc_agent.open_ledger()
         for line in bc_agent.render_timeline(con, args.n):

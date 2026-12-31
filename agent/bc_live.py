@@ -385,6 +385,13 @@ BOARD_HTML = """<!doctype html>
   .acard .certmark { color:#7ee787; font-size:.66rem; border:1px solid rgba(126,231,135,.45);
                      border-radius:999px; padding:1px 8px; letter-spacing:.06em; vertical-align:2px;
                      cursor:default; }
+  .permbox { background:var(--card); border:1px solid var(--line); border-radius:10px;
+             padding:10px 16px; margin:0 0 18px; }
+  .permbox b { font-size:.95rem; }
+  .pchip { display:inline-block; font-size:.74rem; border-radius:999px; padding:2px 10px;
+           margin:3px 4px 2px 0; border:1px solid var(--line); }
+  .pchip.on { color:#7ee787; border-color:rgba(126,231,135,.45); }
+  .pchip.dim { color:var(--dim); }
   .acard.sel { outline:2px solid var(--accent); cursor:pointer; }
   .cat { color:var(--dim); font-size:.66rem; border:1px solid var(--line); border-radius:999px;
          padding:1px 8px; text-transform:uppercase; letter-spacing:.06em; vertical-align:2px; }
@@ -473,6 +480,8 @@ BOARD_HTML = """<!doctype html>
   <div class="flagbar" id="flags"></div>
   <p class="agents-label" id="agents-label">Active agents</p>
   <div class="agents" id="agents"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
+  <p class="agents-label" id="perms-label" style="display:none">Declared permissions (certified)</p>
+  <div id="perms"></div>
   <div class="toolbar">
     <div class="searchbox">
       <input id="q" type="search" placeholder="Search registered agents (name or category)…" autocomplete="off">
@@ -669,24 +678,45 @@ document.getElementById('btn-custom').onclick = () => {
   postCustom({add: {name: name.slice(0, 60), marker: marker.slice(0, 80)}});
 };
 
-/* ---------- Certified agent badge (public directory from byteclear.dev) ---------- */
-/* An agent matching the public certified directory gets a green CERTIFIED mark on its card. */
-let certs = [];
-function isCertified(a) {
+/* ---------- Certified agent badge + permission panel (public directory from byteclear.dev) ---------- */
+/* An agent matching the public certified directory gets a green CERTIFIED mark on its card,
+   and its declared permission matrix (Android-style catalog) is shown in a dedicated panel. */
+let certs = [], permCatalog = [];
+function certFor(a) {
   const nm = String(a.name || '').toLowerCase(), exe = String(a.exe || '').toLowerCase();
-  return certs.some(c =>
+  return certs.find(c =>
     nm === c.name || (c.slug && nm === c.slug) ||
-    (c.marker && (nm.includes(c.marker) || exe.includes(c.marker))));
+    (c.marker && (nm.includes(c.marker) || exe.includes(c.marker)))) || null;
 }
+function isCertified(a) { return !!certFor(a); }
 async function loadCerts() {
   try {
     const d = await (await fetch('https://byteclear.dev/api/v1/certified', {cache:'no-store'})).json();
+    permCatalog = d.catalog || [];
     certs = (d.agents || []).map(a => ({
       name: String(a.agent || '').toLowerCase(),
       slug: String(a.slug || '').toLowerCase(),
       marker: String(a.marker || '').toLowerCase(),
+      permissions: a.permissions || {},
     }));
   } catch (e) {}
+}
+function renderPerms(agents) {
+  const box = document.getElementById('perms');
+  const label = document.getElementById('perms-label');
+  const certed = (agents || []).filter(isCertified);
+  if (!certed.length) { box.innerHTML = ''; label.style.display = 'none'; return; }
+  label.style.display = '';
+  box.innerHTML = certed.map(a => {
+    const c = certFor(a);
+    const perms = (c && c.permissions) || {};
+    const on = permCatalog.filter(p => perms[p.key]);
+    return '<div class="permbox"><b>' + esc(a.name || a.exe) + '</b> ' +
+      '<span class="certmark" title="Certified by ByteClear (byteclear.dev/certified)">&#10003; CERTIFIED</span><br>' +
+      on.map(p => '<span class="pchip on" title="Declared by the developer">' + esc(p.label) + '</span>').join('') +
+      '<span class="pchip dim" title="Everything not listed is a public NOT-declared promise">' +
+      'all other permissions: NOT declared</span></div>';
+  }).join('');
 }
 loadCerts();
 
@@ -839,6 +869,7 @@ async function tick() {
         '<div class="cmd" title="' + esc(a.cmdline) + '">' + esc(a.cmdline) + '</div>';
       box.appendChild(card);
     });
+    renderPerms(agents);
     if (d.events.length) {
       if (feed.querySelector('.empty')) feed.innerHTML = '';
       for (const e of d.events) {
