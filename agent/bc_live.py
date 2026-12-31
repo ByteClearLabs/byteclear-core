@@ -407,7 +407,7 @@ BOARD_HTML = """<!doctype html>
     <button id="btn-theme" class="btn" title="Switch light / dark">&#9788; Light</button>
     <button id="btn-rec" title="Record the live view to a local .webm video (stays on this machine)">&#9679; Record</button>
     <span id="rec-status"></span>
-    <span class="hint">Raw evidence never leaves this machine · Zero LLM</span>
+    <span class="hint">Raw evidence never leaves this machine · 100% verifiable</span>
   </header>
   <div class="kpis">
     <div class="kpi"><div class="v" id="k-total">0</div><div class="k">Events</div></div>
@@ -425,6 +425,11 @@ BOARD_HTML = """<!doctype html>
       <div class="sugg" id="sugg"></div>
     </div>
     <div class="chips" id="watch"></div>
+  </div>
+  <div class="toolbar" id="sensor-bar">
+    <div class="chips" id="sensors"></div>
+    <button class="btn" id="btn-sensor" title="Watch a LAN machine running 'byteclear.exe sensor --token …'">+ Sensor</button>
+    <span class="hint" id="sensor-hint"></span>
   </div>
   <div class="replaybar">
     <button class="btn" id="btn-replay">&#9654; Replay last 30 min</button>
@@ -535,11 +540,79 @@ q.addEventListener('input', () => {
 document.addEventListener('click', e => {
   if (!e.target.closest('.searchbox')) sugg.style.display = 'none';
 });
+
+/* ---------- LAN sensors: watch other machines running byteclear.exe sensor ---------- */
+/* Free: this machine only. Additional sensors are an organization feature (license). */
+let sensors = [];
+try { sensors = JSON.parse(localStorage.getItem('bc_sensors') || '[]'); } catch (e) { sensors = []; }
+let curSensor = null;   // null = this machine
+let sensorErr = '';
+function saveSensors() { localStorage.setItem('bc_sensors', JSON.stringify(sensors)); }
+function renderSensors() {
+  const box = document.getElementById('sensors');
+  box.innerHTML = '';
+  const local = document.createElement('span');
+  local.className = 'chip' + (curSensor ? '' : ' on');
+  local.textContent = 'This machine';
+  local.title = 'Watch the local ledger';
+  local.onclick = () => switchSensor(null);
+  box.appendChild(local);
+  sensors.forEach((s, i) => {
+    const c = document.createElement('span');
+    c.className = 'chip' + (curSensor === s ? ' on' : '');
+    c.textContent = s.name + (sensorErr && curSensor === s ? ' (offline)' : '');
+    c.title = s.url;
+    c.onclick = () => switchSensor(s);
+    const x = document.createElement('span');
+    x.className = 'x'; x.textContent = '\\u00d7';
+    x.title = 'Remove sensor';
+    x.onclick = ev => { ev.stopPropagation(); sensors.splice(i, 1); saveSensors();
+                        if (curSensor === s) switchSensor(null); else renderSensors(); };
+    c.appendChild(x);
+    box.appendChild(c);
+  });
+  const btn = document.getElementById('btn-sensor');
+  btn.onclick = addSensor;
+}
+function switchSensor(s) {
+  curSensor = s; sensorErr = '';
+  since = 0; latestSeq = 0; rowsBuf.length = 0; feed.innerHTML =
+    '<div class="empty">' + (s ? 'Connecting to sensor ' + esc(s.name) + '…' : 'Waiting for local agent activity…') + '</div>';
+  frozen = false;
+  const remote = !!s;
+  btnReplay.style.display = remote ? 'none' : '';
+  document.getElementById('btn-csv').style.display = remote ? 'none' : '';
+  document.getElementById('btn-json').style.display = remote ? 'none' : '';
+  btnReplay6.style.display = 'none';
+  document.getElementById('sensor-hint').textContent = remote
+    ? 'Read-only view pulled from the sensor — its raw ledger stays on that machine' : '';
+  renderSensors();
+}
+function addSensor() {
+  if (sensors.length >= 1 && !licensed) {
+    alert('Multiple LAN sensors are an organization feature.\\n\\n' +
+          'During the beta this is free: email hello@byteclear.dev for a license key, then\\n' +
+          '  byteclear.exe activate --key KEY');
+    return;
+  }
+  const name = (prompt('Sensor name (e.g. gpu-box):') || '').trim();
+  if (!name) return;
+  const url = (prompt('Sensor URL (e.g. http://192.168.1.23:8765):') || '').trim();
+  if (url.slice(0, 7) !== 'http://' && url.slice(0, 8) !== 'https://') { alert('URL must start with http:// or https://'); return; }
+  const token = (prompt('Sensor token:') || '').trim();
+  if (!token) return;
+  sensors.push({name: name.slice(0, 40), url: url.replace(/\\/+$/, ''), token: token.slice(0, 80)});
+  saveSensors();
+  switchSensor(sensors[sensors.length - 1]);
+}
+renderSensors();
+
 (async () => {
   try {
     const d = await (await fetch('/api/meta', {cache:'no-store'})).json();
     registry = d.registry || []; watchlist = d.watchlist || [];
     renderWatch();
+    if (d.exposed) document.querySelector('.badge').textContent = 'LAN SENSOR · 0.0.0.0';
   } catch (e) {}
   try {
     const l = await (await fetch('/api/license', {cache:'no-store'})).json();
@@ -563,7 +636,11 @@ document.addEventListener('click', e => {
 async function tick() {
   if (frozen) return;
   try {
-    const r = await fetch('/api/events?since=' + since + '&limit=80', {cache:'no-store'});
+    const hdrs = {};
+    if (curSensor) hdrs['Authorization'] = 'Bearer ' + curSensor.token;
+    const r = await fetch((curSensor ? curSensor.url : '') +
+                          '/api/events?since=' + since + '&limit=80', {cache:'no-store', headers: hdrs});
+    if (!r.ok) throw new Error('http ' + r.status);
     const d = await r.json();
     since = d.latest_seq; latestSeq = d.latest_seq;
     stats.total = d.total;
@@ -585,7 +662,8 @@ async function tick() {
     const agents = d.agents || [];
     const box = document.getElementById('agents');
     document.getElementById('agents-label').textContent =
-      'Active agents' + (agents.length ? ' (' + agents.length + ')' : '');
+      'Active agents' + (curSensor ? ' · ' + curSensor.name : '') +
+      (agents.length ? ' (' + agents.length + ')' : '');
     box.innerHTML = agents.length ? '' : '<div class="empty" style="padding:14px 4px">No agent processes detected</div>';
     agents.forEach((a, i) => {
       const card = document.createElement('div');
@@ -604,13 +682,14 @@ async function tick() {
     if (d.events.length) {
       if (feed.querySelector('.empty')) feed.innerHTML = '';
       for (const e of d.events) {
+        if (curSensor) e.line = '[' + curSensor.name + '] ' + e.line;
         const row = pushRow(e);
       }
       while (rowsBuf.length > 200) rowsBuf.shift();
       while (feed.children.length > 400) feed.removeChild(feed.firstChild);
       feed.scrollTop = feed.scrollHeight;
     }
-  } catch (e) { frozen = true; }
+  } catch (e) { frozen = true; if (curSensor) { sensorErr = 'offline'; renderSensors(); } }
   setTimeout(tick, 1000);
 }
 tick();
@@ -699,7 +778,7 @@ function drawStage(recElapsed) {
   ctx.fillText('LOCAL ONLY · 127.0.0.1', 664, 71);
   ctx.font = '400 15px "Segoe UI", Roboto, sans-serif';
   ctx.fillStyle = pal().dim;
-  ctx.fillText('Raw evidence never leaves this machine · Zero LLM', 900, 70);
+  ctx.fillText('Raw evidence never leaves this machine · 100% verifiable', 900, 70);
   // KPI cards
   const kpis = [[String(stats.total), 'EVENTS'], [String(stats.proc), 'PROCESS STARTS'],
                 [String(stats.clip), 'CLIPBOARD WRITES'], [stats.chain, 'SHA-256 CHAIN']];
@@ -955,10 +1034,35 @@ class Handler(BaseHTTPRequestHandler):
     def _loopback(self):
         return self.client_address[0] in ("127.0.0.1", "::1")
 
+    def _sensor_authed(self, u):
+        """Non-loopback (LAN sensor) request authenticated? Token via
+        Authorization: Bearer <token> or ?token=. Loopback callers are always
+        trusted; when not exposed there is no token and remote access is off."""
+        tok = getattr(self.server, "lan_token", "")
+        if not tok:
+            return False
+        auth = self.headers.get("Authorization") or ""
+        given = auth[7:].strip() if auth.startswith("Bearer ") else ""
+        if not given:
+            given = parse_qs(u.query).get("token", [""])[0]
+        return bool(given) and given == tok
+
+    def _gate(self, u):
+        """Returns None when the request may proceed, else an error Response tuple.
+        Remote (LAN sensor) callers: token required, read-only whitelist only."""
+        if self._loopback():
+            return None
+        if not self._sensor_authed(u):
+            return (401, '{"error":"sensor token required"}', "application/json")
+        if u.path not in ("/", "/api/events", "/api/meta", "/api/history", "/api/license"):
+            return (403, '{"error":"sensor API is read-only"}', "application/json")
+        return None
+
     def do_GET(self):
-        if not self._loopback():
-            return self._send(403, "loopback only", "text/plain; charset=utf-8")
         u = urlparse(self.path)
+        gate = self._gate(u)
+        if gate:
+            return self._send(gate[0], gate[1], gate[2])
         if u.path == "/":
             return self._send(200, BOARD_HTML, "text/html; charset=utf-8")
         if u.path == "/mcp":
@@ -979,7 +1083,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/meta":
             reg = [{"name": r["name"], "cat": r["cat"], "markers": list(r["markers"])}
                    for r in AGENT_REGISTRY]
-            return self._send(200, json.dumps({"registry": reg, "watchlist": load_watchlist()},
+            return self._send(200, json.dumps({"registry": reg, "watchlist": load_watchlist(),
+                                               "exposed": bool(getattr(self.server, "exposed", False))},
                                               ensure_ascii=False),
                               "application/json; charset=utf-8")
         if u.path == "/api/history":
@@ -1059,9 +1164,12 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
     def do_POST(self):
-        if not self._loopback():
-            return self._send(403, "loopback only", "text/plain; charset=utf-8")
         u = urlparse(self.path)
+        gate = self._gate(u)
+        if gate:
+            return self._send(gate[0], gate[1], gate[2])
+        if not self._loopback():
+            return self._send(403, '{"error":"sensor API is read-only"}', "application/json")
         if u.path == "/mcp":
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -1113,22 +1221,33 @@ class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
 
-def start(port=DEFAULT_PORT):
+def start(port=DEFAULT_PORT, expose=False, token=""):
     """Bind the loopback board, walking to the next ports if one is occupied
-    (other local dev servers may already use the default port)."""
+    (other local dev servers may already use the default port).
+
+    expose=True binds 0.0.0.0 for LAN sensor access: non-loopback callers must
+    present the sensor token and get read-only /api/* views only; the raw ledger
+    stays on this machine."""
     srv = None
     actual = port
+    bind = "0.0.0.0" if expose else "127.0.0.1"
     for p in range(port, port + 20):
         try:
-            srv = LocalServer(("127.0.0.1", p), Handler)
+            srv = LocalServer((bind, p), Handler)
             actual = p
             break
         except OSError:
             continue
     if srv is None:
         raise OSError(f"no free port in {port}..{port + 19}")
+    srv.lan_token = token if expose else ""
+    srv.exposed = bool(expose)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    print(f"[live] Local live activity board: http://127.0.0.1:{actual} (loopback only; raw evidence never leaves this machine)", flush=True)
+    if expose:
+        print(f"[sensor] LAN exposure ON at {bind}:{actual} — read-only API, token required; "
+              f"raw evidence stays on this machine", flush=True)
+    else:
+        print(f"[live] Local live activity board: http://127.0.0.1:{actual} (loopback only; raw evidence never leaves this machine)", flush=True)
     return srv
 
 

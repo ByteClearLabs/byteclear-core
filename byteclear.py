@@ -17,7 +17,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-VERSION = "0.2.3"
+VERSION = "0.2.4"
 UPDATE_ENDPOINT = "https://byteclear.dev/api/v1/version"
 
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -123,16 +123,29 @@ def gate(share=False):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
-def serve(port=bc_live.DEFAULT_PORT):
+def serve(port=bc_live.DEFAULT_PORT, expose=False, token=""):
     """Continuous daemon: local live board + restart the capture window every 300s (avoids silent long-lived WMI subscription expiry)."""
-    print("[serve] ByteClear Ledger daemon started (raw evidence never leaves this machine)", flush=True)
-    bc_live.start(port)
+    bc_live.start(port, expose=expose, token=token)
     threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
     while True:
         try:
             bc_agent.capture(300)
         except Exception as e:
             print(f"[serve] Capture window error: {e}", flush=True)
+        time.sleep(1)
+
+
+def sensor(port=bc_live.DEFAULT_PORT, token=""):
+    """LAN sensor daemon: capture this machine's activity and expose a read-only,
+    token-gated API to the LAN so another machine's ByteClear board can watch it.
+    The raw ledger stays here; the watcher only pulls event lines."""
+    bc_live.start(port, expose=True, token=token)
+    threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
+    while True:
+        try:
+            bc_agent.capture(300)
+        except Exception as e:
+            print(f"[sensor] Capture window error: {e}", flush=True)
         time.sleep(1)
 
 
@@ -375,6 +388,8 @@ WELCOME = """
    byteclear.exe receipt           export a shareable receipt
    byteclear.exe import-receipts receipts.jsonl   ingest signed SDK self-reports
    byteclear.exe activate --key KEY  organization license (extended replay/export)
+   byteclear.exe sensor --token SECRET  LAN sensor daemon (read-only API for another
+                                machine's board; raw evidence stays on this machine)
    byteclear.exe gate --share      opt-in anonymous usage metrics
 
  Replay/export window: 30 minutes free; extended windows are free during the
@@ -405,6 +420,10 @@ def main():
     g = sub.add_parser("gate"); g.add_argument("--share", action="store_true",
         help="Explicit opt-in: upload only an anonymous install fingerprint and counts to the anonymous metrics endpoint")
     s = sub.add_parser("serve"); s.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
+    sn = sub.add_parser("sensor",
+                        help="LAN sensor daemon: token-gated read-only API for another machine's board")
+    sn.add_argument("--token", required=True, help="Shared secret for LAN viewers (min 8 chars)")
+    sn.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
     l = sub.add_parser("live"); l.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
     c = sub.add_parser("capture"); c.add_argument("--seconds", type=int, default=15)
     t = sub.add_parser("timeline"); t.add_argument("--n", type=int, default=50)
@@ -425,6 +444,14 @@ def main():
                         help="Ingest a signed SDK receipts JSONL file into the ledger")
     ir.add_argument("file", help="Path to receipts JSONL (ReceiptEmitter output)")
     args = ap.parse_args()
+    if args.cmd == "sensor":
+        if len(args.token) < 8:
+            print("Sensor token must be at least 8 characters.")
+            return
+        print(f"[sensor] LAN sensor running on 0.0.0.0:{args.port} — add it from another "
+              f"machine's board with this URL and token. Raw evidence stays on this machine.")
+        sensor(args.port, token=args.token)
+        return
     if not args.cmd:
         # Bare launch (double-click): self-update, then GUI first, no text console.
         if FROZEN:
