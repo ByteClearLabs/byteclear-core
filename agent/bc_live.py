@@ -37,6 +37,7 @@ AGENT_REGISTRY = (
     {"name": "CodeBuddy", "markers": ("codebuddy",), "cat": "coding"},
     {"name": "Claude Code", "markers": ("claude",), "cat": "coding"},
     {"name": "OpenAI Codex", "markers": ("codex",), "cat": "coding"},
+    {"name": "ChatGPT", "markers": ("chatgpt",), "cat": "assistant"},
     {"name": "OpenClaw", "markers": ("openclaw",), "cat": "assistant"},
     {"name": "Cursor", "markers": ("cursor",), "cat": "coding"},
     {"name": "Aider", "markers": ("aider",), "cat": "coding"},
