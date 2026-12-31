@@ -6,7 +6,7 @@ import sys
 ROOT = os.path.dirname(os.path.abspath(__file__))
 cmd = [
     sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean",
-    "--onefile", "--name", "byteclear",
+    "--onefile", "--noconsole", "--name", "byteclear",
     "--icon", os.path.join(ROOT, "assets", "byteclear.ico"),
     "--paths", os.path.join(ROOT, "agent"),
     "--hidden-import", "bc_agent",

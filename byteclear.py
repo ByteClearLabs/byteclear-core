@@ -17,6 +17,9 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+VERSION = "0.2.3"
+UPDATE_ENDPOINT = "https://byteclear.dev/api/v1/version"
+
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 sys.path.insert(0, os.path.join(HERE, "agent"))
 
@@ -147,7 +150,7 @@ def _console_is_fresh():
 
 def hide_fresh_console():
     """Hide the console window for GUI paths when launched by double-click.
-    When run from a real terminal the console is shared and stays visible for CLI output."""
+    No-op in windowed (--noconsole) builds, which never own a console."""
     if not _console_is_fresh():
         return
     try:
@@ -157,6 +160,121 @@ def hide_fresh_console():
             ctypes.windll.user32.ShowWindow(hwnd, 0)
     except Exception:
         pass
+
+
+def attach_parent_console():
+    """Windowed (--noconsole) build: reattach to the caller's terminal so CLI
+    subcommands print normally. No-op when already attached (console build or
+    direct terminal run)."""
+    if not FROZEN:
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        if k.GetConsoleWindow():
+            return
+        if not k.AttachConsole(-1):  # ATTACH_PARENT_PROCESS
+            return
+        out = open("CONOUT$", "w", buffering=1, encoding="utf-8", closefd=False)
+        sys.stdout = out
+        sys.stderr = out
+    except Exception:
+        pass
+
+
+def cleanup_old_exe():
+    """Remove the previous binary left behind by a self-update swap."""
+    try:
+        old = sys.executable + ".old"
+        if os.path.exists(old):
+            os.remove(old)
+    except Exception:
+        pass
+
+
+def _version_tuple(v):
+    return tuple(int(x) for x in str(v).strip().lstrip("v").split(".") if x.isdigit())
+
+
+def _fetch(url, timeout, current=None):
+    """GET bytes with one retry; raises on double failure."""
+    import urllib.request
+    last = None
+    for _ in range(2):
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "byteclear-ledger/" + (current or VERSION)})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read()
+        except Exception as e:
+            last = e
+            time.sleep(1)
+    raise last
+
+
+def check_update(current):
+    """Return release info dict when the server offers a newer version; None otherwise
+    (any network/parse failure is silent)."""
+    try:
+        info = json.loads(_fetch(UPDATE_ENDPOINT, 6, current).decode("utf-8"))
+        remote = str(info.get("version") or "")
+        if remote and _version_tuple(remote) > _version_tuple(current) and info.get("url"):
+            return info
+    except Exception:
+        pass
+    return None
+
+
+def auto_update(current):
+    """Startup self-update: download the release zip, verify its SHA-256, swap the
+    running exe (rename-then-replace), relaunch detached and exit. Best-effort and
+    silent: any failure just continues with the current binary."""
+    if not FROZEN:
+        return
+    info = check_update(current)
+    if not info:
+        return
+    import zipfile
+    cur = sys.executable
+    old = cur + ".old"
+    tmpd = os.path.join(DATA_DIR, "update")
+    try:
+        os.makedirs(tmpd, exist_ok=True)
+        zpath = os.path.join(tmpd, "byteclear-%s.zip" % info["version"])
+        with open(zpath, "wb") as f:
+            f.write(_fetch(info["url"], 120, current))
+        want = str(info.get("sha256") or "").lower()
+        if want:
+            h = hashlib.sha256()
+            with open(zpath, "rb") as f:
+                for chunk in iter(lambda: f.read(1024 * 256), b""):
+                    h.update(chunk)
+            if h.hexdigest() != want:
+                os.remove(zpath)
+                return
+        with zipfile.ZipFile(zpath) as z:
+            name = next(n for n in z.namelist() if n.endswith("/byteclear.exe")
+                        or n == "byteclear.exe")
+            staged = os.path.join(tmpd, "byteclear.new.exe")
+            with open(staged, "wb") as f:
+                f.write(z.read(name))
+        if os.path.exists(old):
+            os.remove(old)
+        os.rename(cur, old)          # renaming a running exe is allowed on Windows
+        shutil.copyfile(staged, cur)  # new binary takes the original path (cross-device safe)
+        os.remove(staged)
+        subprocess.Popen([cur], cwd=os.path.dirname(cur), close_fds=True,
+                         creationflags=0x00000008)  # DETACHED_PROCESS
+        os._exit(0)
+    except Exception:
+        if os.environ.get("BC_UPDATE_DEBUG"):
+            import traceback
+            traceback.print_exc()
+        try:  # half-done swap: restore the original name
+            if not os.path.exists(cur) and os.path.exists(old):
+                os.rename(old, cur)
+        except Exception:
+            pass
 
 
 INSTALL_LNK_PS = (
@@ -244,7 +362,7 @@ def live(port=bc_live.DEFAULT_PORT):
 
 WELCOME = """
 ============================================================
- ByteClear Ledger v0.2.2
+ ByteClear Ledger v{version}
 ============================================================
  Installed to : {dest}
  Local ledger : {ledger}
@@ -267,7 +385,7 @@ WELCOME = """
 
 
 def welcome():
-    print(WELCOME.format(dest=DATA_DIR, ledger=bc_agent.LEDGER_DB))
+    print(WELCOME.format(dest=DATA_DIR, ledger=bc_agent.LEDGER_DB, version=VERSION))
     try:
         input("Press Enter to close this window...")
     except EOFError:
@@ -276,7 +394,9 @@ def welcome():
 
 
 def main():
-    ap = argparse.ArgumentParser(description="ByteClear Ledger v0.2.2")
+    if FROZEN and len(sys.argv) > 1:
+        attach_parent_console()
+    ap = argparse.ArgumentParser(description="ByteClear Ledger v" + VERSION)
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status")
     a = sub.add_parser("activate")
@@ -306,10 +426,12 @@ def main():
     ir.add_argument("file", help="Path to receipts JSONL (ReceiptEmitter output)")
     args = ap.parse_args()
     if not args.cmd:
-        # Bare launch (double-click): GUI first, no text console.
-        hide_fresh_console()
-        if not ensure_installed():
-            return  # relaunched from the installed copy
+        # Bare launch (double-click): self-update, then GUI first, no text console.
+        if FROZEN:
+            cleanup_old_exe()
+            auto_update(VERSION)
+            if not ensure_installed():
+                return  # relaunched from the installed copy
         live(getattr(args, "port", bc_live.DEFAULT_PORT))
         return
     if args.cmd == "status":
