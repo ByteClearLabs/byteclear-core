@@ -303,6 +303,143 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
     return agents
 
 
+# ---------- Human-readable activity interpretation (deterministic, zero LLM) ----------
+# Every interpreted line stays anchored to its raw ledger #seq; no claim is made
+# without evidence in the event's own fields (path / URL / cmdline / preview).
+
+GENERIC_HELPERS = {"bash.exe", "python.exe", "pythonw.exe", "powershell.exe",
+                   "pwsh.exe", "node.exe", "cmd.exe", "wscript.exe",
+                   "cscript.exe", "sh.exe", "git.exe"}
+AGENT_EXE_HINTS = ("codebuddy", "claude", "codex", "cursor", "chatgpt",
+                   "genie", "tsbx-launcher", "windsurf", "copilot", "gemini",
+                   "aider", "cline", "openclaw", "workbuddy", "trae", "kilocode")
+NOISE_EXES = {
+    "conhost.exe", "dllhost.exe", "timeout.exe", "armcc.exe", "armlink.exe",
+    "armsm.exe", "conhost", "cmd.exe", "svchost.exe", "runtimebroker.exe",
+    "searchindexer.exe", "msedgewebview2.exe", "compattelrunner.exe",
+    "sihost.exe", "taskhostw.exe", "ctfmon.exe", "spoolsv.exe",
+    "audiodg.exe", "dwm.exe", "explorer.exe", "smss.exe", "csrss.exe",
+    "wininit.exe", "services.exe", "lsass.exe", "fontdrvhost.exe",
+}
+SECRET_WORDS = ("password", "passwd", "pwd=", "secret", "token", "api_key",
+                "apikey", "credential", "private.key", "id_rsa", ".env",
+                "密码", "口令", "密钥", "私钥")
+DOC_EXTS = (".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf",
+            ".md", ".txt", ".rtf", ".csv", ".odt", ".pages")
+MAIL_HOSTS = ("mail.", "outlook.", "gmail.", "foxmail.", "163.com",
+              "126.com", "qq.com", "qiye.aliyun.com", "alimail", "imap.", "smtp.")
+CLOUD_AUTH_WORDS = ("oauth", "authorize", "consent", "signin", "login",
+                    "sso", "accounts.google.com", "login.microsoftonline",
+                    "auth0", "okta", "saml")
+
+
+def _short_path(path):
+    """Shorten long absolute paths while keeping drive, folder and filename."""
+    p = str(path or "").replace("/", "\\")
+    parts = [x for x in p.split("\\") if x]
+    if len(parts) <= 3:
+        return p
+    return parts[0] + "\\…\\" + "\\".join(parts[-2:])
+
+
+def _drive_tag(path):
+    p = str(path or "")
+    if len(p) > 1 and p[1] == ":":
+        return "系统盘 " + p[0].upper() + ":" if p[0].upper() == "C" else p[0].upper() + " 盘"
+    if p.startswith("\\\\"):
+        return "网络共享"
+    return ""
+
+
+def interpret(typ, subject, d):
+    """Return (kind, label, human_text, important) for a raw ledger event."""
+    subject = str(subject or "")
+    d = d or {}
+    blob = (subject + " " + str(d.get("cmdline", "")) + " " + str(d.get("path", "")) + " " +
+            str(d.get("preview", ""))).lower()
+    has_secret = any(w in blob for w in SECRET_WORDS)
+
+    if typ == "process.stop":
+        return "noise", "进程", "进程结束：" + subject, False
+
+    if typ == "file.change":
+        raw_act = str(d.get("action", "变更"))
+        act = {"created": "新建", "modified": "修改", "deleted": "删除",
+               "renamed": "重命名", "rename target": "重命名", "删除": "删除",
+               "创建": "新建", "修改": "修改"}.get(raw_act, raw_act)
+        path = str(d.get("path") or subject)
+        drive = _drive_tag(path)
+        is_doc = path.lower().endswith(DOC_EXTS)
+        target = "文档" if is_doc else "文件"
+        where = _short_path(path) + (f"（{drive}）" if drive else "")
+        kind = "doc" if is_doc else ("sysfile" if drive.startswith("系统盘") else "file")
+        label = "文档" if is_doc else ("系统盘" if drive.startswith("系统盘") else "文件")
+        return kind, label, f"{act}了{target}：{where}", True
+
+    if typ == "clipboard.write":
+        preview = str(d.get("preview") or "").strip()
+        chars = d.get("chars", "?")
+        if has_secret:
+            return "secret", "凭据", (f"⚠ 剪贴板出现疑似密码/密钥文本（{chars} 字，仅本地记录哈希，"
+                                     f"未上传）：{preview[:40]}"), True
+        snip = (preview[:60] + ("…" if len(preview) > 60 else "")) if preview else "（内容未读取）"
+        return "clipboard", "剪贴板", f"复制了文本（{chars} 字）：{snip}", True
+
+    if typ == "browser.navigate":
+        url = subject
+        low = url.lower()
+        if any(h in low for h in MAIL_HOSTS):
+            return "mail", "邮件", "打开了邮箱网页：" + url[:100], True
+        if any(w in low for w in CLOUD_AUTH_WORDS):
+            return "cloud", "云端授权", "云端登录/授权：" + url[:100], True
+        if has_secret:
+            return "secret", "凭据", "⚠ 网页地址含凭据关键词：" + url[:100], True
+        return "browser", "网页", "访问了网页：" + url[:100], True
+
+    if typ == "browser.request":
+        url = subject
+        low = url.lower()
+        if any(w in low for w in ("upload", "post", "submit", "/api/", "send")):
+            return "upload", "外发", "向外部发送数据：" + url[:100], True
+        if any(h in low for h in MAIL_HOSTS):
+            return "mail", "邮件", "邮箱网页通信：" + url[:100], True
+        return "browser", "网络", "发出了网络请求：" + url[:100], False
+
+    if typ == "sdk.self_report":
+        claimed = d.get("claimed", "")
+        return "process", "自述", f"Agent 自述：{claimed}（{subject}）", True
+
+    if typ == "reconcile.result":
+        flags = d.get("flags") or []
+        return ("secret", "偏离", f"对账发现 {len(flags)} 项声明与实测偏离", True) if flags else \
+               ("process", "对账", "对账完成：声明与实测一致", True)
+
+    if typ == "process.start":
+        exe = subject[4:].strip() if subject.startswith("pid=") else subject.strip()
+        low = exe.lower()
+        cmd = str(d.get("cmdline", ""))
+        if low in NOISE_EXES or low[:-4] in NOISE_EXES:
+            return "noise", "系统进程", "系统进程启动：" + exe, False
+        if low in GENERIC_HELPERS or low[:-4] in GENERIC_HELPERS:
+            tag = _task_tag(cmd)
+            if tag:
+                return "process", "任务", f"执行任务/脚本：{tag}（{exe}）", True
+            return "noise", "辅助进程", f"辅助进程：{exe}", False
+        if any(w in low for w in ("outlook", "thunderbird", "foxmail", "mail")):
+            return "mail", "邮件", "打开了邮件客户端：" + exe, True
+        if any(w in low for w in ("credential", "keychain", "vault")):
+            return "secret", "凭据", "访问了系统凭据管理器：" + exe, True
+        if has_secret:
+            return "secret", "凭据", "⚠ 启动命令含密码/密钥关键词：" + exe + " · " + cmd[:80], True
+        if any(w in cmd.lower() for w in ("curl ", "invoke-restmethod", "wget ", "--upload", "upload/")):
+            return "upload", "外发", "发起外部数据传输：" + exe + " · " + cmd[:80], True
+        if any(h in low for h in AGENT_EXE_HINTS):
+            return "process", "Agent", "启动了 Agent：" + exe + f"（pid {d.get('pid', '?')}）", True
+        return "noise", "进程", "普通进程启动：" + exe, False
+
+    return "process", "事件", f"{typ}：{subject}", False
+
+
 def render_rows(rows):
     """Turn ledger rows (seq, ts, type, subject, detail) into API event dicts."""
     events = []
@@ -313,8 +450,11 @@ def render_rows(rows):
             d = {}
         rule = bc_agent.RULES.get(typ)
         line = rule(subject, d) if rule else f"{typ}: {subject}"
+        kind, label, act, important = interpret(typ, subject, d)
         events.append({"seq": seq, "ts": ts[:19].replace("T", " "),
-                       "type": typ, "subject": subject, "line": line})
+                       "type": typ, "subject": subject, "line": line,
+                       "kind": kind, "label": label, "act": act,
+                       "important": important})
     return events
 
 
@@ -551,6 +691,12 @@ BOARD_HTML = """<!doctype html>
   .focus-banner b { color:var(--accent); }
   .row .ts { color:var(--dim); font-family:ui-monospace,Consolas,monospace; font-size:.86rem; white-space:nowrap; }
   .row .tag { color:var(--accent); font-size:.76rem; min-width:132px; white-space:nowrap; }
+  .row .tag.k-secret { color:#ff8080; border-color:rgba(229,72,77,.45); }
+  .row .tag.k-upload, .row .tag.k-cloud, .row .tag.k-mail { color:#f0b429; }
+  .row .tag.k-doc, .row .tag.k-sysfile { color:#3fb950; }
+  .row .tag.k-clipboard { color:#79c0ff; }
+  .row .tag.k-noise { color:var(--dim); }
+  #btn-view { border-color:var(--accent); color:var(--accent); }
   .row .msg { flex:1; }
   .row .seq { color:var(--dim); font-family:ui-monospace,Consolas,monospace; font-size:.8rem; white-space:nowrap; }
   .empty { color:var(--dim); text-align:center; padding:48px 20px; }
@@ -621,6 +767,7 @@ BOARD_HTML = """<!doctype html>
   </aside>
   <section id="maincol">
   <div class="replaybar">
+    <button class="btn" id="btn-view" title="Toggle human-readable activity vs raw ledger events">&#9673; 活动解读</button>
     <button class="btn" id="btn-replay">&#9654; Replay last 30 min</button>
     <button class="btn" id="btn-replay6" style="display:none">&#9654; Replay 6 h</button>
     <button class="btn" id="btn-live" style="display:none">&#10074;&#10074; Back to live</button>
@@ -721,23 +868,34 @@ function pal() {
 }
 
 /* ---------- Registry search + monitor watchlist (add/remove which agents to play) ---------- */
-let registry = [], watchlist = [], selAgent = null, licensed = false;
+let registry = [], watchlist = [], selAgent = null, licensed = false, semanticMode = true;
 function pushRow(e) {
   rowsBuf.push(e);
   const row = document.createElement('div'); row.className = 'row';
-  row.dataset.subj = ((e.subject || '') + ' ' + (e.line || '')).toLowerCase();
-  if (selAgent && !row.dataset.subj.includes(selAgent.toLowerCase())) row.classList.add('hide');
+  row.dataset.subj = ((e.subject || '') + ' ' + (e.line || '') + ' ' + (e.act || '')).toLowerCase();
+  row.dataset.important = e.important === false ? '0' : '1';
   row.innerHTML = '<span class="ts">' + esc(e.ts) + '</span>' +
-                  '<span class="tag">' + esc(e.type) + '</span>' +
-                  '<span class="msg">' + esc(e.line) + '</span>' +
+                  '<span class="tag' + (semanticMode ? ' k-' + esc(e.kind || 'process') : '') + '">' +
+                    esc(semanticMode ? (e.label || e.type) : e.type) + '</span>' +
+                  '<span class="msg">' + esc(semanticMode && e.act ? e.act : e.line) + '</span>' +
                   '<span class="seq">#seq ' + e.seq + '</span>';
+  row.title = semanticMode && e.act ? ('原始账本：' + e.line) : (e.act || '');
   feed.appendChild(row);
+  applyRowVisibility(row);
   return row;
 }
-function applyFilter() {
+function applyRowVisibility(row) {
   const t = selAgent ? selAgent.toLowerCase() : null;
-  for (const row of feed.querySelectorAll('.row'))
-    row.classList.toggle('hide', !!t && !row.dataset.subj.includes(t));
+  const hidden = (semanticMode && row.dataset.important === '0') ||
+                 (!!t && !row.dataset.subj.includes(t));
+  row.classList.toggle('hide', hidden);
+}
+function renderFeedFromBuf() {
+  feed.innerHTML = '';
+  for (const e of rowsBuf) pushRow(e);
+}
+function applyFilter() {
+  for (const row of feed.querySelectorAll('.row')) applyRowVisibility(row);
   const fb = document.getElementById('focus-banner');
   if (selAgent) {
     fb.style.display = 'block';
@@ -1062,6 +1220,14 @@ document.getElementById('side-toggle').onclick = () => {
 
 /* ---------- History replay (recordable) + ledger export ---------- */
 let replaying = false;
+document.getElementById('btn-view').addEventListener('click', () => {
+  semanticMode = !semanticMode;
+  const b = document.getElementById('btn-view');
+  b.innerHTML = semanticMode ? '&#9673; 活动解读' : '&#9646; 原始事件';
+  b.style.borderColor = semanticMode ? 'var(--accent)' : '';
+  b.style.color = semanticMode ? 'var(--accent)' : '';
+  renderFeedFromBuf();
+});
 const btnReplay = document.getElementById('btn-replay');
 const btnReplay6 = document.getElementById('btn-replay6');
 const btnLive = document.getElementById('btn-live');
