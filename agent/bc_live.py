@@ -375,7 +375,13 @@ BOARD_HTML = """<!doctype html>
   .kpi .v { font-size:1.7rem; font-weight:700; color:var(--accent); }
   .kpi .k { color:var(--muted); font-size:.82rem; letter-spacing:.06em; text-transform:uppercase; }
   .agents-label { color:var(--muted); font-size:.78rem; letter-spacing:.1em; text-transform:uppercase; margin:0 0 8px; }
-  .agents { display:grid; grid-template-columns:repeat(auto-fill,minmax(230px,1fr)); gap:10px; margin:0 0 18px; }
+  .split2 { display:grid; grid-template-columns:340px minmax(0,1fr); gap:18px; align-items:start; }
+  #side { position:sticky; top:12px; max-height:calc(100vh - 36px); overflow:auto;
+          padding-right:2px; }
+  .split2.collapsed { grid-template-columns:minmax(0,1fr); }
+  .split2.collapsed #side { display:none; }
+  #side-toggle { font-size:.78rem; }
+  .agents { display:grid; grid-template-columns:1fr; gap:8px; margin:0 0 14px; }
   .acard { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:10px 14px; }
   .acard.live { border-color:var(--accent); }
   .acard .nm { font-weight:700; font-size:1.02rem; }
@@ -385,6 +391,16 @@ BOARD_HTML = """<!doctype html>
   .acard .certmark { color:#7ee787; font-size:.66rem; border:1px solid rgba(126,231,135,.45);
                      border-radius:999px; padding:1px 8px; letter-spacing:.06em; vertical-align:2px;
                      cursor:default; }
+  .acard .certmark.off { color:var(--dim); border:1px dashed var(--line); }
+  .netico { display:inline-block; font-size:.68rem; border-radius:999px; padding:1px 8px;
+            margin-left:4px; vertical-align:2px; border:1px solid var(--line); color:var(--muted);
+            cursor:default; letter-spacing:.04em; }
+  .netico.lan { color:#79c0ff; border-color:rgba(121,192,255,.4); }
+  .netico.cloud { color:#d2a8ff; border-color:rgba(210,168,255,.4); }
+  .capture-ok { color:#7ee787; border-color:rgba(126,231,135,.45); }
+  .capture-stale { color:#f5a524; border-color:rgba(245,165,36,.5); }
+  #capture-state { font-size:.7rem; border:1px solid var(--line); border-radius:999px;
+                   padding:2px 10px; letter-spacing:.06em; color:var(--dim); cursor:default; }
   .permbox { background:var(--card); border:1px solid var(--line); border-radius:10px;
              padding:10px 16px; margin:0 0 18px; }
   .permbox b { font-size:.95rem; }
@@ -457,7 +473,8 @@ BOARD_HTML = """<!doctype html>
   footer { color:var(--dim); font-size:.82rem; margin-top:16px; }
   #stage { position:fixed; left:-9999px; top:0; }
   @media (max-width:760px) { .kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
-    .row .tag { min-width:0; } .hint { margin-left:0; } }
+    .row .tag { min-width:0; } .hint { margin-left:0; }
+    .split2 { grid-template-columns:1fr; } #side { position:static; max-height:none; } }
 </style>
 </head>
 <body>
@@ -465,6 +482,7 @@ BOARD_HTML = """<!doctype html>
   <header>
     <h1>Byte<span>Clear</span> · Live Activity</h1>
     <span class="badge">LOCAL ONLY · 127.0.0.1</span>
+    <span id="capture-state" title="LIVE: new events are being written to the local ledger. STALE: no new events for over 2 minutes while the board is open - the capture loop may have stopped; restart the client.">&#9679; CAPTURE</span>
     <button id="btn-theme" class="btn" title="Switch light / dark">&#9788; Light</button>
     <button id="btn-rec" title="Record the live view to a local .webm video (stays on this machine)">&#9679; Record</button>
     <span id="rec-status"></span>
@@ -478,7 +496,11 @@ BOARD_HTML = """<!doctype html>
   </div>
   <p class="agents-label" id="flags-label" style="display:none">Dual-mode flags</p>
   <div class="flagbar" id="flags"></div>
-  <p class="agents-label" id="agents-label">Active agents</p>
+  <div class="split2" id="split2">
+  <aside id="side">
+  <p class="agents-label" id="agents-label" style="display:flex;align-items:center;gap:10px">Active agents
+    <span id="agents-count" style="font-weight:400"></span>
+    <button class="btn" id="side-toggle" title="Collapse the agent sidebar to give the timeline full width">&#9664; Collapse</button></p>
   <div class="agents" id="agents"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
   <p class="agents-label" id="perms-label" style="display:none">Declared permissions (certified)</p>
   <div id="perms"></div>
@@ -496,6 +518,8 @@ BOARD_HTML = """<!doctype html>
     <button class="btn" id="btn-sensor" title="Add a monitoring source: this machine, a LAN machine, or a cloud LLM">+ Add source</button>
     <span class="hint" id="sensor-hint"></span>
   </div>
+  </aside>
+  <section id="maincol">
   <div class="replaybar">
     <button class="btn" id="btn-replay">&#9654; Replay last 30 min</button>
     <button class="btn" id="btn-replay6" style="display:none">&#9654; Replay 6 h</button>
@@ -508,6 +532,8 @@ BOARD_HTML = """<!doctype html>
   </div>
   <p class="hint" id="plan-line" style="margin:0 0 14px; text-align:left"></p>
   <div class="feed" id="feed"><div class="empty">Waiting for local agent activity…</div></div>
+  </section>
+  </div>
   <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="https://byteclear.dev" style="color:#4da3ff">byteclear.dev</a> · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
 </main>
 <canvas id="stage" width="1280" height="720"></canvas>
@@ -554,6 +580,15 @@ BOARD_HTML = """<!doctype html>
 </div>
 <script>
 let since = 0, frozen = false, latestSeq = 0;
+let lastEvtWall = 0;   // wall clock of last incoming event - drives the CAPTURE watchdog badge
+function setCapture(state) {
+  const el = document.getElementById('capture-state');
+  if (!el) return;
+  if (state === 'live') { el.innerHTML = '&#9679; CAPTURE · LIVE'; el.className = 'capture-ok';
+    el.title = 'New events are being written to the local ledger.'; }
+  else { el.innerHTML = '&#9679; CAPTURE · STALE'; el.className = 'capture-stale';
+    el.title = 'No new events for over 2 minutes while the board is open - the capture loop may have stopped. Restart the client (double-click byteclear.exe). If it persists, report to hello@byteclear.dev.'; }
+}
 const feed = document.getElementById('feed');
 const rowsBuf = [];
 const stats = { total: 0, proc: 0, clip: 0, chain: 'OK' };
@@ -689,6 +724,26 @@ function certFor(a) {
     (c.marker && (nm.includes(c.marker) || exe.includes(c.marker)))) || null;
 }
 function isCertified(a) { return !!certFor(a); }
+/* Network shape per agent: where the agent RUNS (icon 1) + where its model runs (icon 2).
+   Honest by construction: cards come from this machine's ledger -> LOCAL; when the board
+   views a LAN sensor source -> LAN; agents in known cloud-model families get a CLOUD MODEL
+   chip because their model runs in someone else's cloud while the agent process is local. */
+const CLOUD_MODEL_MARKERS = ['claude', 'codex', 'chatgpt', 'openai', 'gemini', 'copilot',
+                             'cursor', 'deepseek', 'qwen', 'kimi', 'grok', 'mistral'];
+function netBadges(a) {
+  const blob = ((a.name || '') + ' ' + (a.exe || '') + ' ' + (a.cmdline || '')).toLowerCase();
+  const out = [];
+  if (curSensor) {
+    out.push('<span class="netico lan" title="Runs on a LAN machine (sensor mode): ' +
+             esc(curSensor.name) + '. That machine keeps its own raw ledger.">&#127760; LAN</span>');
+  } else {
+    out.push('<span class="netico" title="Runs on this machine - observed from the local ledger">&#128421; LOCAL</span>');
+  }
+  if (CLOUD_MODEL_MARKERS.some(m => blob.includes(m))) {
+    out.push('<span class="netico cloud" title="This agent family calls a cloud model API. The API calls originate from the local process, so they are observed here; the model itself runs in the vendor cloud.">&#9730; CLOUD MODEL</span>');
+  }
+  return out.join('');
+}
 async function loadCerts() {
   try {
     const d = await (await fetch('https://byteclear.dev/api/v1/certified', {cache:'no-store'})).json();
@@ -739,7 +794,7 @@ function renderSensors() {
   sensors.forEach((s, i) => {
     const c = document.createElement('span');
     c.className = 'chip' + (curSensor === s ? ' on' : '');
-    c.textContent = s.name + (sensorErr && curSensor === s ? ' (offline)' : '');
+    c.textContent = '🌐 ' + s.name + (sensorErr && curSensor === s ? ' (offline)' : '');
     c.title = s.url;
     c.onclick = () => switchSensor(s);
     const x = document.createElement('span');
@@ -849,8 +904,8 @@ async function tick() {
     document.getElementById('k-chain').textContent = d.chain;
     const agents = d.agents || [];
     const box = document.getElementById('agents');
-    document.getElementById('agents-label').textContent =
-      'Active agents' + (curSensor ? ' · ' + curSensor.name : '') +
+    document.getElementById('agents-count').textContent =
+      (curSensor ? ' · ' + curSensor.name : '') +
       (agents.length ? ' (' + agents.length + ')' : '');
     box.innerHTML = agents.length ? '' : '<div class="empty" style="padding:14px 4px">No agent processes detected</div>';
     agents.forEach((a, i) => {
@@ -862,15 +917,19 @@ async function tick() {
       card.onclick = () => { selAgent = active ? null : a.exe; applyFilter(); };
       const nm = a.name || a.exe.replace(/\\.exe$/i, '');
       const certTip = 'Certified by ByteClear: behavior declarations + signed receipts continuously reconciled with independent observation (byteclear.dev/certified)';
+      const offTip = 'No ByteClear certification on file: declared permissions are not reconciled against observed behavior. Agents can self-certify free during beta (byteclear.dev/certified).';
       card.innerHTML = '<div class="nm">' + esc(nm) +
-        (isCertified(a) ? ' <span class="certmark" title="' + certTip + '">&#10003; CERTIFIED</span>' : '') +
+        (isCertified(a) ? ' <span class="certmark" title="' + certTip + '">&#10003; CERTIFIED</span>'
+                        : ' <span class="certmark off" title="' + offTip + '">&#9675; UNCERTIFIED</span>') +
         (a.cat ? ' <span class="cat">' + esc(a.cat) + '</span>' : '') + '</div>' +
+        '<div class="netrow">' + netBadges(a) + '</div>' +
         '<div class="meta">pid ' + esc(a.pid) + ' · started ' + esc(a.started.slice(11)) + '</div>' +
         '<div class="cmd" title="' + esc(a.cmdline) + '">' + esc(a.cmdline) + '</div>';
       box.appendChild(card);
     });
     renderPerms(agents);
     if (d.events.length) {
+      lastEvtWall = Date.now();
       if (feed.querySelector('.empty')) feed.innerHTML = '';
       for (const e of d.events) {
         if (curSensor) e.line = '[' + curSensor.name + '] ' + e.line;
@@ -880,10 +939,19 @@ async function tick() {
       while (feed.children.length > 400) feed.removeChild(feed.firstChild);
       feed.scrollTop = feed.scrollHeight;
     }
-  } catch (e) { frozen = true; if (curSensor) { sensorErr = 'offline'; renderSensors(); } }
+    setCapture(lastEvtWall && (Date.now() - lastEvtWall < 120000) ? 'live' : 'stale');
+  } catch (e) { setCapture('stale'); if (curSensor) { sensorErr = 'offline'; renderSensors(); } }
   setTimeout(tick, 1000);
 }
 tick();
+
+/* Sidebar collapse: give the timeline full width; state kept per session */
+const splitEl = document.getElementById('split2');
+document.getElementById('side-toggle').onclick = () => {
+  const collapsed = splitEl.classList.toggle('collapsed');
+  document.getElementById('side-toggle').innerHTML =
+    collapsed ? '&#9654; Agents' : '&#9664; Collapse';
+};
 
 /* ---------- History replay (recordable) + ledger export ---------- */
 let replaying = false;
