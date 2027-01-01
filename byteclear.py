@@ -123,16 +123,22 @@ def gate(share=False):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
-def serve(port=bc_live.DEFAULT_PORT, expose=False, token=""):
-    """Continuous daemon: local live board + restart the capture window every 300s (avoids silent long-lived WMI subscription expiry)."""
-    bc_live.start(port, expose=expose, token=token)
+def _capture_loop(tag="serve"):
+    """Background kernel/clipboard/file capture with 300s subscription rotation
+    (avoids silent long-lived WMI subscription expiry)."""
     threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
     while True:
         try:
             bc_agent.capture(300)
         except Exception as e:
-            print(f"[serve] Capture window error: {e}", flush=True)
+            print(f"[{tag}] Capture window error: {e}", flush=True)
         time.sleep(1)
+
+
+def serve(port=bc_live.DEFAULT_PORT, expose=False, token=""):
+    """Continuous daemon: local live board + background capture."""
+    bc_live.start(port, expose=expose, token=token)
+    _capture_loop("serve")
 
 
 def sensor(port=bc_live.DEFAULT_PORT, token=""):
@@ -355,11 +361,12 @@ def ensure_installed():
 
 
 def live(port=bc_live.DEFAULT_PORT):
-    """Start the local live activity board and present it in a native client window
-    (pywebview / WebView2); falls back to the default browser when unavailable.
-    Reads the existing ledger; no capture. Blocks until the window is closed."""
+    """Start the local live activity board, background capture and present it in a
+    native client window (pywebview / WebView2); falls back to the default browser
+    when unavailable. Blocks until the window is closed."""
     hide_fresh_console()
     srv = bc_live.start(port)
+    threading.Thread(target=_capture_loop, args=("live",), daemon=True).start()
     url, native = bc_live.present(srv)
     if native:
         print(f"[live] board at {url} (native window) — closed", flush=True)
