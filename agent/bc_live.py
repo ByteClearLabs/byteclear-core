@@ -195,7 +195,9 @@ def _task_tag(cmdline):
     common = {'bin', 'app', 'resources', 'system32', 'windows', 'programs',
               'local', 'users', 'administrator', 'temp', 'node_modules',
               'appdata', 'codebuddy', 'codebudd', 'bash', 'git', 'usr',
-              'roaming', 'vendor', 'harness', 'extensions', 'launcher', 'cn'}
+              'roaming', 'vendor', 'harness', 'extensions', 'launcher', 'cn',
+              'serve', 'live', 'capture', 'sensor', 'test', 'byteclear'}
+    script_exts = ('.py', '.js', '.mjs', '.cjs', '.ts', '.sh', '.bat', '.cmd', '.ps1')
 
     def clean(s):
         s = s.strip('()[]{}\'",;:')
@@ -204,6 +206,12 @@ def _task_tag(cmdline):
                 s = s[len(p):]
         return s.strip()
 
+    def ok(cand):
+        low = cand.lower()
+        return bool(cand) and len(cand) > 1 and not low.endswith('.exe') \
+            and low not in common and not re.fullmatch(r'0x[0-9a-f]+', low)
+
+    cands = []
     for t in toks:  # pass 1: path-like tokens (script / project dir), flags with =value
         if len(t) <= 3 and t[0] in '-/':
             continue  # short flags like -c, /c
@@ -217,15 +225,18 @@ def _task_tag(cmdline):
             continue  # this token IS the executable — skip entirely
         for cand in reversed(segs):
             cand = clean(cand)
-            low = cand.lower()
-            if not cand or low.endswith('.exe') or low in common:
-                continue
-            return cand[:28]
+            if ok(cand):
+                cands.append(cand)
+    for c in cands:  # prefer script filename over incidental data files / icons
+        if c.lower().endswith(script_exts):
+            return c[:28]
+    if cands:
+        return cands[0][:28]
     for t in toks:  # pass 2: bare tokens
         if t.startswith('-') or t.startswith('/'):
             continue
         c = clean(t)
-        if c and len(c) > 1 and not c.lower().endswith('.exe'):
+        if ok(c):
             return c[:28]
     return None
 
@@ -351,7 +362,7 @@ def _drive_tag(path):
     return ""
 
 
-def interpret(typ, subject, d):
+def interpret(typ, subject, d, task_tag=None):
     """Return (kind, label, human_text, important) for a raw ledger event."""
     subject = str(subject or "")
     d = d or {}
@@ -421,9 +432,11 @@ def interpret(typ, subject, d):
         if low in NOISE_EXES or low[:-4] in NOISE_EXES:
             return "noise", "系统进程", "系统进程启动：" + exe, False
         if low in GENERIC_HELPERS or low[:-4] in GENERIC_HELPERS:
-            tag = _task_tag(cmd)
+            tag = task_tag or _task_tag(cmd)
             if tag:
-                return "process", "任务", f"执行任务/脚本：{tag}（{exe}）", True
+                if low.startswith("curl") or low.startswith("wget"):
+                    return "upload", "外发", f"任务 {tag} 调用网络工具：{exe}", True
+                return "process", "任务", f"任务 {tag} 执行：{exe}", True
             return "noise", "辅助进程", f"辅助进程：{exe}", False
         if any(w in low for w in ("outlook", "thunderbird", "foxmail", "mail")):
             return "mail", "邮件", "打开了邮件客户端：" + exe, True
@@ -435,22 +448,69 @@ def interpret(typ, subject, d):
             return "upload", "外发", "发起外部数据传输：" + exe + " · " + cmd[:80], True
         if any(h in low for h in AGENT_EXE_HINTS):
             return "process", "Agent", "启动了 Agent：" + exe + f"（pid {d.get('pid', '?')}）", True
+        if task_tag:
+            return "process", "任务", f"任务 {task_tag} 执行：{exe}", True
         return "noise", "进程", "普通进程启动：" + exe, False
 
     return "process", "事件", f"{typ}：{subject}", False
 
 
 def render_rows(rows):
-    """Turn ledger rows (seq, ts, type, subject, detail) into API event dicts."""
-    events = []
+    """Turn ledger rows (seq, ts, type, subject, detail) into API event dicts.
+
+    Short-lived child processes often have an empty cmdline (they exit before WMI can
+    be queried), so task identity is inherited from the nearest ancestor with a cmdline;
+    repeated <task, exe> starts within 4s are collapsed into one readable activity line.
+    """
+    parsed = []
+    pid_meta = {}
     for seq, ts, typ, subject, detail in rows:
         try:
             d = json.loads(detail)
         except Exception:
             d = {}
+        parsed.append((seq, ts, typ, subject, d))
+        pid = d.get("pid")
+        if pid is not None:
+            rec = pid_meta.setdefault(str(pid), {"cmd": "", "ppid": None})
+            if d.get("cmdline"):
+                rec["cmd"] = d["cmdline"]
+            if d.get("parent_pid") is not None:
+                rec["ppid"] = str(d["parent_pid"])
+
+    def inherited_tag(pid):
+        seen = set()
+        cur = str(pid) if pid is not None else None
+        for _ in range(5):
+            if not cur or cur in seen:
+                return None
+            seen.add(cur)
+            rec = pid_meta.get(cur)
+            if not rec:
+                return None
+            tag = _task_tag(rec["cmd"])
+            if tag:
+                return tag
+            cur = rec["ppid"]
+        return None
+
+    events = []
+    last_shown = {}
+    for seq, ts, typ, subject, d in parsed:
         rule = bc_agent.RULES.get(typ)
         line = rule(subject, d) if rule else f"{typ}: {subject}"
-        kind, label, act, important = interpret(typ, subject, d)
+        tag = inherited_tag(d.get("pid")) if typ == "process.start" else None
+        kind, label, act, important = interpret(typ, subject, d, task_tag=tag)
+        if important and typ == "process.start" and tag:
+            try:
+                epoch = datetime.fromisoformat(ts).timestamp()
+            except Exception:
+                epoch = 0
+            key = (tag, subject)
+            if epoch - last_shown.get(key, -999) < 4.0:
+                important = False  # collapse the burst of subprocesses of one task
+            else:
+                last_shown[key] = epoch
         events.append({"seq": seq, "ts": ts[:19].replace("T", " "),
                        "type": typ, "subject": subject, "line": line,
                        "kind": kind, "label": label, "act": act,

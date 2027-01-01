@@ -157,11 +157,15 @@ def now_iso():
 
 
 def enrich_cmdline(cx, pid):
-    try:
-        p = cx.Win32_Process(ProcessId=pid)[0]
-        return (p.CommandLine or "")[:512]
-    except Exception:
-        return ""
+    for _ in range(3):
+        try:
+            p = cx.Win32_Process(ProcessId=pid)[0]
+            if p.CommandLine:
+                return (p.CommandLine or "")[:512]
+        except Exception:
+            pass
+        time.sleep(0.04)  # short-lived child may not be queryable on the first tick
+    return ""
 
 
 def wmi_watch(q, kind, wmi_class):
