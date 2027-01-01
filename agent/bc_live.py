@@ -419,27 +419,31 @@ BOARD_HTML = """<!doctype html>
   * { box-sizing:border-box; }
   body { margin:0; font:16px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
          background:var(--bg); color:var(--text); }
-  main { max-width:1200px; margin:0 auto; padding:28px 24px 40px; }
-  header { display:flex; flex-wrap:wrap; align-items:baseline; gap:14px;
-           border-bottom:1px solid var(--line); padding-bottom:18px; }
-  h1 { font-size:1.9rem; margin:0; letter-spacing:.3px; }
+  main { max-width:1200px; margin:0 auto; padding:10px 18px 20px; }
+  header { display:flex; flex-wrap:wrap; align-items:center; gap:10px;
+           border-bottom:1px solid var(--line); padding-bottom:8px; }
+  h1 { font-size:1.22rem; margin:0; letter-spacing:.3px; }
   h1 span { color:var(--accent); }
-  .badge { font-size:.78rem; color:var(--accent); border:1px solid var(--accent);
-           border-radius:999px; padding:3px 12px; letter-spacing:.08em; }
+  .badge { font-size:.7rem; color:var(--accent); border:1px solid var(--accent);
+           border-radius:999px; padding:2px 9px; letter-spacing:.08em; }
+  #header-hint { display:none; }
   .hint { margin-left:auto; color:var(--dim); font-size:.85rem; }
-  #btn-rec { font:inherit; font-size:.85rem; font-weight:600; color:var(--text);
+  #btn-rec { font:inherit; font-size:.78rem; font-weight:600; color:var(--text);
              background:var(--card); border:1px solid var(--line); border-radius:999px;
-             padding:5px 16px; cursor:pointer; letter-spacing:.04em; }
+             padding:3px 12px; cursor:pointer; letter-spacing:.04em; }
   #btn-rec:hover { border-color:var(--accent); color:var(--accent); }
   #btn-rec.recording { border-color:#e5484d; color:#e5484d; }
   #rec-status { color:var(--dim); font-size:.8rem; }
-  .kpis { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:20px 0 24px; }
-  .kpi { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 18px; }
-  .kpi .v { font-size:1.7rem; font-weight:700; color:var(--accent); }
-  .kpi .k { color:var(--muted); font-size:.82rem; letter-spacing:.06em; text-transform:uppercase; }
+  #btn-theme { font-size:.78rem; padding:3px 10px; }
+  .kpis { display:flex; gap:8px; margin:10px 0 12px; }
+  .kpi { flex:1; min-width:0; background:var(--card); border:1px solid var(--line);
+         border-radius:8px; padding:6px 12px; display:flex; align-items:baseline; gap:8px; }
+  .kpi .v { font-size:1.15rem; font-weight:700; color:var(--accent); white-space:nowrap; }
+  .kpi .k { color:var(--muted); font-size:.7rem; letter-spacing:.06em; text-transform:uppercase;
+            white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .agents-label { color:var(--muted); font-size:.78rem; letter-spacing:.1em; text-transform:uppercase; margin:0 0 8px; }
   .split2 { display:grid; grid-template-columns:360px minmax(0,1fr); gap:18px; align-items:start; }
-  #side { position:sticky; top:12px; max-height:calc(100vh - 36px); overflow:auto;
+  #side { position:sticky; top:8px; max-height:calc(100vh - 110px); overflow:auto;
           padding-right:2px; scrollbar-gutter:stable; }
   .split2.collapsed { grid-template-columns:minmax(0,1fr); }
   .split2.collapsed #side { display:none; }
@@ -511,7 +515,7 @@ BOARD_HTML = """<!doctype html>
   .replaybar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px;
                color:var(--muted); font-size:.85rem; }
   .row.hide { display:none; }
-  .flagbar { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 14px; }
+  .flagbar { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 10px; }
   .flag { display:inline-flex; align-items:center; gap:8px; background:var(--card);
           border:1px solid var(--line); border-radius:8px; padding:6px 12px; font-size:.82rem; }
   .flag.red { border-color:#e5484d; color:#ff8080; }
@@ -519,7 +523,7 @@ BOARD_HTML = """<!doctype html>
   .flag .subj { color:var(--muted); font-family:ui-monospace,Consolas,monospace; font-size:.78rem;
                 max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   .feed { background:var(--card); border:1px solid var(--line); border-radius:12px;
-          padding:10px 0; max-height:calc(100vh - 260px); overflow:auto; }
+          padding:6px 0; max-height:calc(100vh - 165px); overflow:auto; }
   .row { display:flex; gap:14px; padding:9px 20px; border-bottom:1px solid var(--rowline);
          font-size:1.02rem; align-items:baseline; }
   .row:last-child { border-bottom:none; }
@@ -567,7 +571,7 @@ BOARD_HTML = """<!doctype html>
     <button id="btn-theme" class="btn" title="Switch light / dark">&#9788; Light</button>
     <button id="btn-rec" title="Record the live view to a local .webm video (stays on this machine)">&#9679; Record</button>
     <span id="rec-status"></span>
-    <span class="hint">Raw evidence never leaves this machine · 100% verifiable</span>
+    <span class="hint" id="header-hint" title="Raw evidence never leaves this machine · 100% verifiable">Raw evidence never leaves this machine · 100% verifiable</span>
   </header>
   <div class="kpis">
     <div class="kpi"><div class="v" id="k-total">0</div><div class="k">Events</div></div>
