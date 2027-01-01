@@ -349,10 +349,10 @@ BOARD_HTML = """<!doctype html>
 <style>
   :root { color-scheme: dark; --bg:#0e1420; --card:#161f30; --line:#25334d;
           --accent:#4da3ff; --text:#e8edf5; --muted:#8fa0b8; --dim:#5a6a82;
-          --rowline:#1c273b; }
+          --rowline:#1c273b; --card2:#1c2a44; --amber:#f0b429; --green:#3fb950; }
   html[data-theme="light"] { color-scheme: light; --bg:#f5f7fb; --card:#ffffff;
           --line:#d9e1ee; --accent:#1f6fd6; --text:#1a2433; --muted:#5a6a82;
-          --dim:#8a97ab; --rowline:#e9eef6; }
+          --dim:#8a97ab; --rowline:#e9eef6; --card2:#eef3fa; --amber:#b7791f; --green:#1a7f37; }
   * { box-sizing:border-box; }
   body { margin:0; font:16px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;
          background:var(--bg); color:var(--text); }
@@ -384,7 +384,11 @@ BOARD_HTML = """<!doctype html>
   .agents { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; margin:0 0 14px; }
   .acard { background:var(--card); border:1px solid var(--line); border-radius:10px;
            padding:10px 14px; min-width:0; max-width:100%; overflow:hidden; }
-  .acard.live { border-color:var(--accent); }
+  .acard.live { border-left:3px solid var(--green); }
+  .acard .livedot { display:inline-block; width:8px; height:8px; border-radius:50%;
+                    background:var(--green); box-shadow:0 0 6px var(--green);
+                    flex:0 0 auto; }
+  .acard:hover { border-color:var(--muted); }
   .acard .nm { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px;
                font-weight:700; font-size:1.02rem; min-width:0; }
   .acard.live .nm { color:var(--accent); }
@@ -393,10 +397,12 @@ BOARD_HTML = """<!doctype html>
                  margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .acard .cmd { color:var(--muted); font-size:.76rem; margin-top:3px; min-width:0;
                 overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .acard .certmark { color:#7ee787; font-size:.66rem; border:1px solid rgba(126,231,135,.45);
+  .acard .certmark { color:var(--green); background:rgba(63,185,80,.14); font-size:.66rem;
+                     border:1px solid rgba(63,185,80,.5);
                      border-radius:999px; padding:1px 8px; letter-spacing:.06em;
                      cursor:default; white-space:nowrap; }
-  .acard .certmark.off { color:var(--dim); border:1px dashed var(--line); }
+  .acard .certmark.off { color:var(--amber); background:rgba(240,180,41,.1);
+                         border:1px dashed rgba(240,180,41,.55); }
   .netico { display:inline-block; font-size:.68rem; border-radius:999px; padding:1px 8px;
             border:1px solid var(--line); color:var(--muted);
             cursor:default; letter-spacing:.04em; white-space:nowrap; }
@@ -413,7 +419,7 @@ BOARD_HTML = """<!doctype html>
            margin:3px 4px 2px 0; border:1px solid var(--line); }
   .pchip.on { color:#7ee787; border-color:rgba(126,231,135,.45); }
   .pchip.dim { color:var(--dim); }
-  .acard.sel { outline:2px solid var(--accent); cursor:pointer; }
+  .acard.sel { background:var(--card2); border-color:var(--accent); cursor:pointer; }
   .cat { color:var(--dim); font-size:.66rem; border:1px solid var(--line); border-radius:999px;
          padding:1px 8px; text-transform:uppercase; letter-spacing:.06em; vertical-align:2px; }
   .toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px; }
@@ -452,6 +458,11 @@ BOARD_HTML = """<!doctype html>
   .row { display:flex; gap:14px; padding:9px 20px; border-bottom:1px solid var(--rowline);
          font-size:1.02rem; align-items:baseline; }
   .row:last-child { border-bottom:none; }
+  .feed .row:nth-child(even) { background:var(--card2); }
+  .focus-banner { display:none; background:rgba(77,163,255,.12); border:1px solid rgba(77,163,255,.45);
+                  color:var(--text); border-radius:8px; padding:7px 14px; font-size:.85rem;
+                  margin:0 0 10px; }
+  .focus-banner b { color:var(--accent); }
   .row .ts { color:var(--dim); font-family:ui-monospace,Consolas,monospace; font-size:.86rem; white-space:nowrap; }
   .row .tag { color:var(--accent); font-size:.76rem; min-width:132px; white-space:nowrap; }
   .row .msg { flex:1; }
@@ -503,7 +514,7 @@ BOARD_HTML = """<!doctype html>
   <div class="flagbar" id="flags"></div>
   <div class="split2" id="split2">
   <aside id="side">
-  <p class="agents-label" id="agents-label" style="display:flex;align-items:center;gap:10px">Active agents
+  <p class="agents-label" id="agents-label" title="ByteClear records ALL agent processes on this machine — capture is global, not per-card. The green dot marks the most recently started agent; click any card to focus the timeline on it." style="display:flex;align-items:center;gap:10px">Active agents
     <span id="agents-count" style="font-weight:400"></span>
     <button class="btn" id="side-toggle" title="Collapse the agent sidebar to give the timeline full width">&#9664; Collapse</button></p>
   <div class="agents" id="agents"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
@@ -536,6 +547,7 @@ BOARD_HTML = """<!doctype html>
     <button class="btn" id="btn-csv6" style="display:none">CSV (6h)</button>
   </div>
   <p class="hint" id="plan-line" style="margin:0 0 14px; text-align:left"></p>
+  <div id="focus-banner" class="focus-banner"></div>
   <div class="feed" id="feed"><div class="empty">Waiting for local agent activity…</div></div>
   </section>
   </div>
@@ -642,6 +654,11 @@ function applyFilter() {
   const t = selAgent ? selAgent.toLowerCase() : null;
   for (const row of feed.querySelectorAll('.row'))
     row.classList.toggle('hide', !!t && !row.dataset.subj.includes(t));
+  const fb = document.getElementById('focus-banner');
+  if (selAgent) {
+    fb.style.display = 'block';
+    fb.innerHTML = '&#9654; Focused on <b>' + esc(selAgent) + '</b> &mdash; the timeline shows only this agent. Click its card again to see ALL agents.';
+  } else fb.style.display = 'none';
 }
 async function postWatch(body) {
   const r = await fetch('/api/watchlist', {method:'POST', headers:{'content-type':'application/json'},
@@ -918,12 +935,12 @@ async function tick() {
       const active = selAgent && a.exe === selAgent;
       card.className = 'acard' + (i === 0 ? ' live' : '') + (active ? ' sel' : '');
       card.style.cursor = 'pointer';
-      card.title = 'Click to focus playback on this agent, click again to show all';
+      card.title = 'ByteClear records ALL agents on this machine (global capture). Click to focus the timeline on this one; click again to show all.';
       card.onclick = () => { selAgent = active ? null : a.exe; applyFilter(); };
       const nm = a.name || a.exe.replace(/\\.exe$/i, '');
       const certTip = 'Certified by ByteClear: behavior declarations + signed receipts continuously reconciled with independent observation (byteclear.dev/certified)';
       const offTip = 'No ByteClear certification on file: declared permissions are not reconciled against observed behavior. Agents can self-certify free during beta (byteclear.dev/certified).';
-      card.innerHTML = '<div class="nm">' + esc(nm) +
+      card.innerHTML = '<div class="nm">' + (i === 0 ? '<span class="livedot" title="Most recently started agent"></span>' : '') + esc(nm) +
         (isCertified(a) ? ' <span class="certmark" title="' + certTip + '">&#10003; CERTIFIED</span>'
                         : ' <span class="certmark off" title="' + offTip + '">&#9675; UNCERTIFIED</span>') +
         (a.cat ? ' <span class="cat">' + esc(a.cat) + '</span>' : '') + '</div>' +
