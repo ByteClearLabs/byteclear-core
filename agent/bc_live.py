@@ -422,7 +422,9 @@ BOARD_HTML = """<!doctype html>
   .acard.sel { background:var(--card2); border-color:var(--accent); cursor:pointer; }
   .cat { color:var(--dim); font-size:.66rem; border:1px solid var(--line); border-radius:999px;
          padding:1px 8px; text-transform:uppercase; letter-spacing:.06em; vertical-align:2px; }
-  .toolbar { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px; }
+  .toolbar { position:sticky; top:0; z-index:4; display:flex; flex-wrap:wrap; gap:10px;
+             align-items:center; margin:0 0 10px; padding:8px 0;
+             background:var(--bg); border-bottom:1px solid var(--line); }
   .searchbox { position:relative; }
   .searchbox input { font:inherit; font-size:.9rem; background:var(--card); color:var(--text);
                      border:1px solid var(--line); border-radius:8px; padding:7px 12px; width:280px; }
@@ -517,23 +519,21 @@ BOARD_HTML = """<!doctype html>
   <p class="agents-label" id="agents-label" title="ByteClear records ALL agent processes on this machine — capture is global, not per-card. The green dot marks the most recently started agent; click any card to focus the timeline on it." style="display:flex;align-items:center;gap:10px">Active agents
     <span id="agents-count" style="font-weight:400"></span>
     <button class="btn" id="side-toggle" title="Collapse the agent sidebar to give the timeline full width">&#9664; Collapse</button></p>
-  <div class="agents" id="agents"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
-  <p class="agents-label" id="perms-label" style="display:none">Declared permissions (certified)</p>
-  <div id="perms"></div>
   <div class="toolbar">
     <div class="searchbox">
       <input id="q" type="search" placeholder="Search registered agents (name or category)…" autocomplete="off">
       <div class="sugg" id="sugg"></div>
     </div>
     <div class="chips" id="watch"></div>
-    <button class="btn" id="btn-custom" title="Watch any third-party agent: declare a process-name keyword and it gets its own card. No SDK or vendor cooperation needed.">+ Custom agent</button>
-    <div class="chips" id="customs"></div>
-  </div>
-  <div class="toolbar" id="sensor-bar">
-    <div class="chips" id="sensors"></div>
     <button class="btn" id="btn-sensor" title="Add a monitoring source: this machine, a LAN machine, or a cloud LLM">+ Add source</button>
+    <button class="btn" id="btn-custom" title="Watch any third-party agent: declare a process-name keyword and it gets its own card. No SDK or vendor cooperation needed.">+ Custom agent</button>
+    <div class="chips" id="sensors"></div>
+    <div class="chips" id="customs"></div>
     <span class="hint" id="sensor-hint"></span>
   </div>
+  <div class="agents" id="agents"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
+  <p class="agents-label" id="perms-label" style="display:none">Declared permissions (certified)</p>
+  <div id="perms"></div>
   </aside>
   <section id="maincol">
   <div class="replaybar">
