@@ -17,7 +17,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-VERSION = "0.2.8"
+VERSION = "0.2.9"
 UPDATE_ENDPOINT = "https://byteclear.dev/api/v1/version"
 
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(HERE, "agent"))
 
 import bc_agent
 import bc_cdp
+import bc_inner_observer
 import bc_live
 
 try:  # Reconciliation engine is closed-source and only present in internal builds; the public Ledger client runs standalone.
@@ -123,10 +124,34 @@ def gate(share=False):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
+SPLASH_SHOWN_AT = time.monotonic()
+SPLASH_GUI_DWELL = 2.5  # keep the brand splash readable on GUI launches
+
+
+def close_splash(min_dwell=0.0):
+    """Dismiss the PyInstaller bootloader splash when the board is ready.
+
+    GUI launches pass SPLASH_GUI_DWELL so the splash stays up long enough to
+    read; text CLI commands close it immediately.
+    """
+    try:
+        import pyi_splash
+        if not pyi_splash.is_alive():
+            return
+        if min_dwell > 0:
+            wait = min_dwell - (time.monotonic() - SPLASH_SHOWN_AT)
+            if wait > 0:
+                time.sleep(wait)
+        pyi_splash.close()
+    except Exception:
+        pass
+
+
 def _capture_loop(tag="serve"):
     """Background kernel/clipboard/file capture with 300s subscription rotation
     (avoids silent long-lived WMI subscription expiry)."""
     threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
+    threading.Thread(target=bc_inner_observer.background_loop, daemon=True).start()
     while True:
         try:
             bc_agent.capture(300)
@@ -138,6 +163,7 @@ def _capture_loop(tag="serve"):
 def serve(port=bc_live.DEFAULT_PORT, expose=False, token=""):
     """Continuous daemon: local live board + background capture."""
     bc_live.start(port, expose=expose, token=token)
+    close_splash(SPLASH_GUI_DWELL)
     _capture_loop("serve")
 
 
@@ -146,7 +172,9 @@ def sensor(port=bc_live.DEFAULT_PORT, token=""):
     token-gated API to the LAN so another machine's ByteClear board can watch it.
     The raw ledger stays here; the watcher only pulls event lines."""
     bc_live.start(port, expose=True, token=token)
+    close_splash(SPLASH_GUI_DWELL)
     threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
+    threading.Thread(target=bc_inner_observer.background_loop, daemon=True).start()
     while True:
         try:
             bc_agent.capture(300)
@@ -367,6 +395,7 @@ def live(port=bc_live.DEFAULT_PORT):
     hide_fresh_console()
     srv = bc_live.start(port)
     threading.Thread(target=_capture_loop, args=("live",), daemon=True).start()
+    close_splash(SPLASH_GUI_DWELL)
     url, native = bc_live.present(srv)
     if native:
         print(f"[live] board at {url} (native window) — closed", flush=True)
@@ -632,6 +661,8 @@ def main():
     ce.add_argument("--token", default="", help="Certification token (empty = apply first)")
     ce.add_argument("--api", default=CERT_API, help="ByteClear API base URL")
     args = ap.parse_args()
+    if args.cmd not in ("live", "serve", "sensor"):
+        close_splash()
     if args.cmd == "sensor":
         if len(args.token) < 8:
             print("Sensor token must be at least 8 characters.")

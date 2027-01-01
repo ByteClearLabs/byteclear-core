@@ -19,6 +19,7 @@ import csv
 import io
 import json
 import os
+import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -235,14 +236,50 @@ def _task_tag(cmdline):
     for t in toks:  # pass 2: bare tokens
         if t.startswith('-') or t.startswith('/'):
             continue
+        if '\\' in t or '/' in t:
+            continue  # path fragments are unreadable tags; fall back to the run time
         c = clean(t)
         if ok(c):
             return c[:28]
     return None
 
 
-def detect_agents(con, scan=4000, watchlist=None, custom=None):
-    """Return currently-running agent-like processes derived from process start/stop events.
+_K32 = None
+
+
+def _kernel32():
+    global _K32
+    if _K32 is None:
+        import ctypes
+        _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    return _K32
+
+
+def pid_alive(pid):
+    """Cheap OS-level liveness probe. An agent whose pid no longer exists must not stay
+    listed as running just because its process.stop event was missed while capture was off."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    try:
+        k32 = _kernel32()
+        h = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED = exists, no rights
+        try:
+            code = ctypes.c_ulong()
+            if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return code.value == 259  # STILL_ACTIVE
+            return True
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return True
+
+
+def detect_agents(con, scan=4000, watchlist=None, custom=None, include_ended=False):
+    """Return agent-like processes derived from process start/stop events.
 
     Ledger formats: process.start -> subject = exe name, detail.pid = pid;
                     process.stop  -> subject = "pid=<pid> <name>".
@@ -251,6 +288,8 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
     registry runs next; processes matching neither are not listed.
     Agents are sorted by their most recent ledger activity (live work first); tasks
     sharing a display name get a distinguishing tag from their command line.
+    include_ended=True also returns recently stopped processes for task grouping
+    (each entry carries a `running` flag).
     """
     if custom is None:
         custom = load_custom_agents()
@@ -260,6 +299,8 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
         (scan,),
     ).fetchall()
     running = {}
+    seen = {}
+    ended = set()
     last_seen = {}
     for seq, ts, typ, subject, detail in rows:
         try:
@@ -282,16 +323,24 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
                 reg = next((r for r in AGENT_REGISTRY if any(m in blob for m in r["markers"])), None)
             if reg is None:
                 continue
-            running[pid] = {"pid": pid, "exe": exe, "cmdline": cmdline[:600],
-                            "started": ts[:19].replace("T", " "),
-                            "name": reg["name"], "cat": reg["cat"]}
+            rec = {"pid": pid, "exe": exe, "cmdline": cmdline[:600],
+                   "started": ts[:19].replace("T", " "),
+                   "name": reg["name"], "cat": reg["cat"]}
+            seen[pid] = rec
+            ended.discard(pid)
+            running[pid] = rec
         elif typ == "process.stop":
+            ended.add(pid)
             running.pop(pid, None)
-    for a in running.values():
+    pool = seen if include_ended else running
+    for a in pool.values():
         last = last_seen.get(a["pid"])
         a["last"] = (last or a["started"])[:19].replace("T", " ")
-    agents = sorted(running.values(),
-                    key=lambda a: (a["last"], a["started"]), reverse=True)[:8]
+        a["running"] = (a["pid"] not in ended) and pid_alive(a["pid"])
+    agents = sorted(pool.values(),
+                    key=lambda a: (a["last"], a["started"]), reverse=True)[:16 if include_ended else 8]
+    if not include_ended:
+        agents = [a for a in agents if a["running"]]
     namec = {}
     for a in agents:
         namec[a["name"]] = namec.get(a["name"], 0) + 1
@@ -334,7 +383,7 @@ NOISE_EXES = {
 }
 SECRET_WORDS = ("password", "passwd", "pwd=", "secret", "token", "api_key",
                 "apikey", "credential", "private.key", "id_rsa", ".env",
-                "密码", "口令", "密钥", "私钥")
+                "密码", "口令", "密钥", "私钥", "凭据")
 DOC_EXTS = (".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf",
             ".md", ".txt", ".rtf", ".csv", ".odt", ".pages")
 MAIL_HOSTS = ("mail.", "outlook.", "gmail.", "foxmail.", "163.com",
@@ -353,115 +402,216 @@ def _short_path(path):
     return parts[0] + "\\…\\" + "\\".join(parts[-2:])
 
 
+def _short_url(url):
+    """Keep domain + short path so a business backend URL is readable at a glance."""
+    s = str(url or "").strip()
+    try:
+        from urllib.parse import urlparse
+        p = urlparse(s)
+        host = p.netloc
+        path = (p.path or "")[:70]
+        q = ("?" + p.query[:40]) if p.query else ""
+        return host + path + q if host else s[:110]
+    except Exception:
+        return s[:110]
+
+
 def _drive_tag(path):
     p = str(path or "")
     if len(p) > 1 and p[1] == ":":
-        return "系统盘 " + p[0].upper() + ":" if p[0].upper() == "C" else p[0].upper() + " 盘"
+        return "system drive " + p[0].upper() + ":" if p[0].upper() == "C" else "drive " + p[0].upper() + ":"
     if p.startswith("\\\\"):
-        return "网络共享"
+        return "network share"
     return ""
 
 
+def _en_legacy(s):
+    """Translate BC-authored Chinese strings in older ledger rows (verbatim agent text stays untouched)."""
+    s = str(s or "")
+    if s.startswith("[已脱敏"):
+        return "[redacted: credential-like value" + (s[s.find(","):] if "," in s else "]")
+    if s.startswith("填写「"):
+        return "fill '" + s[3:].replace("」= ", "' = ")
+    return s
+
+
 def interpret(typ, subject, d, task_tag=None):
-    """Return (kind, label, human_text, important) for a raw ledger event."""
-    subject = str(subject or "")
-    d = d or {}
+    """Return (kind, label, human_text, important) for a raw ledger event.
+
+    ByteClear-authored framing is English only. Any non-English characters visible in
+    the feed come verbatim from the agent's own output/title/arguments, never from BC.
+    """
+    subject = _en_legacy(subject)
+    d = dict(d or {})
+    for k in ("preview", "args"):
+        if k in d:
+            d[k] = _en_legacy(d[k])
     blob = (subject + " " + str(d.get("cmdline", "")) + " " + str(d.get("path", "")) + " " +
-            str(d.get("preview", ""))).lower()
-    has_secret = any(w in blob for w in SECRET_WORDS)
+            str(d.get("preview", "")) + " " + str(d.get("args", "")) + " " +
+            str(d.get("url", "")) + " " + str(d.get("tool", "")) + " " +
+            str(d.get("hint", ""))).lower()
+    has_secret = bool(d.get("secret")) or any(w in blob for w in SECRET_WORDS)
 
     if typ == "process.stop":
-        return "noise", "进程", "进程结束：" + subject, False
+        return "noise", "Process", "Process exited: " + subject, False
 
     if typ == "file.change":
-        raw_act = str(d.get("action", "变更"))
-        act = {"created": "新建", "modified": "修改", "deleted": "删除",
-               "renamed": "重命名", "rename target": "重命名", "删除": "删除",
-               "创建": "新建", "修改": "修改"}.get(raw_act, raw_act)
+        raw_act = str(d.get("action", "change"))
+        act = {"created": "Created", "modified": "Modified", "deleted": "Deleted",
+               "renamed": "Renamed", "rename target": "Renamed", "删除": "Deleted",
+               "创建": "Created", "新增": "Created", "修改": "Modified"}.get(raw_act, raw_act)
+        if re.search(r"[\u4e00-\u9fff]", act):
+            act = "Changed"
         path = str(d.get("path") or subject)
         drive = _drive_tag(path)
         is_doc = path.lower().endswith(DOC_EXTS)
-        target = "文档" if is_doc else "文件"
-        where = _short_path(path) + (f"（{drive}）" if drive else "")
-        kind = "doc" if is_doc else ("sysfile" if drive.startswith("系统盘") else "file")
-        label = "文档" if is_doc else ("系统盘" if drive.startswith("系统盘") else "文件")
-        return kind, label, f"{act}了{target}：{where}", True
+        target = "document" if is_doc else "file"
+        where = _short_path(path) + (f" ({drive})" if drive else "")
+        kind = "doc" if is_doc else ("sysfile" if drive.startswith("system drive") else "file")
+        label = "Document" if is_doc else ("System drive" if drive.startswith("system drive") else "File")
+        return kind, label, f'{act} {target}: "{where}"', True
 
     if typ == "clipboard.write":
         preview = str(d.get("preview") or "").strip()
         chars = d.get("chars", "?")
         if has_secret:
-            return "secret", "凭据", (f"⚠ 剪贴板出现疑似密码/密钥文本（{chars} 字，仅本地记录哈希，"
-                                     f"未上传）：{preview[:40]}"), True
-        snip = (preview[:60] + ("…" if len(preview) > 60 else "")) if preview else "（内容未读取）"
-        return "clipboard", "剪贴板", f"复制了文本（{chars} 字）：{snip}", True
+            return "secret", "Credential", (f'⚠ Credential-like text on clipboard ({chars} chars, '
+                                            f'local hash only, not uploaded): "{preview[:40]}"'), True
+        snip = (preview[:60] + ("…" if len(preview) > 60 else "")) if preview else "(content not read)"
+        return "clipboard", "Clipboard", f'Copied text ({chars} chars): "{snip}"', True
 
     if typ == "browser.navigate":
         url = subject
         low = url.lower()
         if any(h in low for h in MAIL_HOSTS):
-            return "mail", "邮件", "打开了邮箱网页：" + url[:100], True
+            return "mail", "Mail", 'Opened webmail: "' + url[:100] + '"', True
         if any(w in low for w in CLOUD_AUTH_WORDS):
-            return "cloud", "云端授权", "云端登录/授权：" + url[:100], True
+            return "cloud", "Cloud auth", 'Cloud sign-in / authorization: "' + url[:100] + '"', True
         if has_secret:
-            return "secret", "凭据", "⚠ 网页地址含凭据关键词：" + url[:100], True
-        return "browser", "网页", "访问了网页：" + url[:100], True
+            return "secret", "Credential", '⚠ URL contains credential-like keywords: "' + url[:100] + '"', True
+        return "browser", "Web", 'Visited: "' + url[:100] + '"', True
 
     if typ == "browser.request":
         url = subject
         low = url.lower()
         if any(w in low for w in ("upload", "post", "submit", "/api/", "send")):
-            return "upload", "外发", "向外部发送数据：" + url[:100], True
+            return "upload", "Outbound", 'Sent data externally: "' + url[:100] + '"', True
         if any(h in low for h in MAIL_HOSTS):
-            return "mail", "邮件", "邮箱网页通信：" + url[:100], True
-        return "browser", "网络", "发出了网络请求：" + url[:100], False
+            return "mail", "Mail", 'Webmail traffic: "' + url[:100] + '"', True
+        return "browser", "Network", 'Network request: "' + url[:100] + '"', False
 
     if typ == "sdk.self_report":
         claimed = d.get("claimed", "")
-        return "process", "自述", f"Agent 自述：{claimed}（{subject}）", True
+        return "process", "Self-report", f'Agent self-report: "{claimed}" ("{subject}")', True
 
     if typ == "reconcile.result":
         flags = d.get("flags") or []
-        return ("secret", "偏离", f"对账发现 {len(flags)} 项声明与实测偏离", True) if flags else \
-               ("process", "对账", "对账完成：声明与实测一致", True)
+        return ("secret", "Deviation", f"Reconciliation found {len(flags)} declaration vs observation deviation(s)", True) if flags else \
+               ("process", "Reconciled", "Reconciliation complete: declarations match observations", True)
+
+    # ---- Internal agent observation: streaming text, own CDP session, system session ----
+    def _url_meaning(url, prefix):
+        low = url.lower()
+        if any(h in low for h in MAIL_HOSTS):
+            return "mail", "Mail", prefix + 'opened webmail: "' + url[:100] + '"', True
+        if any(w in low for w in CLOUD_AUTH_WORDS):
+            return "cloud", "Cloud auth", "⚠ " + prefix + 'triggered cloud sign-in / authorization: "' + url[:100] + '"', True
+        if has_secret:
+            return "secret", "Credential", "⚠ " + prefix + 'URL contains credential-like keywords: "' + url[:100] + '"', True
+        if any(w in low for w in ("upload", "post", "/api/", "submit", "delete", "publish")):
+            return "upload", "Outbound", prefix + 'submitted / uploaded data: "' + _short_url(url) + '"', True
+        return "browser", "Web", prefix + 'visited: "' + _short_url(url) + '"', True
+
+    if typ in ("agent.stream_text", "agent.stream_reasoning"):
+        text = str(d.get("preview") or subject).strip()
+        snip = text[:90] + ("…" if len(text) > 90 else "")
+        flag = "⚠ credential-like keywords · " if has_secret else ""
+        if typ == "agent.stream_reasoning":
+            return "stream", "Reasoning", flag + 'Agent reasoning (verbatim): "' + snip + '"', True
+        return "stream", "Stream text", flag + 'Agent output (verbatim): "' + snip + '"', True
+
+    if typ == "agent.session_title":
+        return "task", "Task", 'Agent task title (verbatim): "' + subject[:80] + '"', True
+
+    if typ in ("agent.tool_call", "agent.automation_url"):
+        tool = str(d.get("tool") or subject)
+        args = str(d.get("args") or "")
+        low_tool = tool.lower()
+        if typ == "agent.automation_url":
+            return _url_meaning(subject, "Automation ")
+        if tool.startswith("Browser") or low_tool in ("browsercdp", "browser"):
+            url = args if args.startswith("http") else ""
+            if url:
+                return _url_meaning(url, "CDP session ")
+            if has_secret:
+                return "secret", "Credential", f'⚠ CDP session call contains credential-like keywords: {tool} · "{args[:60]}"', True
+            return "browser", "CDP session", 'Own CDP session executed: ' + tool + (f' ("{args[:60]}")' if args else ""), True
+        if has_secret:
+            return "secret", "Credential", f'⚠ Agent tool call contains credential-like keywords: {tool} · "{args[:60]}"', True
+        if any(w in blob for w in ("curl ", "invoke-restmethod", "wget ", "--upload", "upload/")):
+            return "upload", "Outbound", f'Agent called network tool: {tool} · "{args[:70]}"', True
+        return "process", "Tool", "Agent called tool: " + tool + (f' ("{args[:70]}")' if args else ""), True
+
+    if typ == "agent.tool_result":
+        status = str(d.get("status") or "")
+        prev = str(d.get("preview") or "").strip()
+        failed = status and status != "completed" or any(w in prev.lower() for w in ("error", "denied", "failed", "拒绝"))
+        return ("secret", "Deviation", f'⚠ Tool failed or denied: {subject} · "{prev[:70]}"', True) if failed else \
+               ("process", "Tool result", f"Tool returned: {subject}", False)
+
+    if typ == "agent.system_session":
+        sig = str(d.get("signal") or "")
+        if "auth" in sig.lower() or "auth" in subject.lower():
+            return "secret", "Credential", "⚠ System session / credential state changed: " + (sig or subject), True
+        if "session.new" in subject.lower():
+            return "process", "System session", "New system agent session: " + str(d.get("session") or "")[:12], True
+        return "noise", "System session", "System session state: " + subject, False
+
+    if typ == "agent.cdp_result":
+        return "browser", "CDP data", f"Own CDP session read page data: {d.get('bytes', '?')} bytes (sha {str(d.get('sha256', ''))[:10]})", True
 
     if typ == "process.start":
         exe = subject[4:].strip() if subject.startswith("pid=") else subject.strip()
         low = exe.lower()
         cmd = str(d.get("cmdline", ""))
         if low in NOISE_EXES or low[:-4] in NOISE_EXES:
-            return "noise", "系统进程", "系统进程启动：" + exe, False
+            return "noise", "System process", "System process started: " + exe, False
         if low in GENERIC_HELPERS or low[:-4] in GENERIC_HELPERS:
             tag = task_tag or _task_tag(cmd)
             if tag:
                 if low.startswith("curl") or low.startswith("wget"):
-                    return "upload", "外发", f"任务 {tag} 调用网络工具：{exe}", True
-                return "process", "任务", f"任务 {tag} 执行：{exe}", True
-            return "noise", "辅助进程", f"辅助进程：{exe}", False
+                    return "upload", "Outbound", f"Task {tag} called network tool: {exe}", True
+                return "process", "Task", f"Task {tag} executed: {exe}", True
+            return "noise", "Helper process", f"Helper process: {exe}", False
         if any(w in low for w in ("outlook", "thunderbird", "foxmail", "mail")):
-            return "mail", "邮件", "打开了邮件客户端：" + exe, True
+            return "mail", "Mail", "Opened mail client: " + exe, True
         if any(w in low for w in ("credential", "keychain", "vault")):
-            return "secret", "凭据", "访问了系统凭据管理器：" + exe, True
+            return "secret", "Credential", "Accessed system credential manager: " + exe, True
         if has_secret:
-            return "secret", "凭据", "⚠ 启动命令含密码/密钥关键词：" + exe + " · " + cmd[:80], True
+            return "secret", "Credential", f'⚠ Launch command contains credential-like keywords: {exe} · "{cmd[:80]}"', True
         if any(w in cmd.lower() for w in ("curl ", "invoke-restmethod", "wget ", "--upload", "upload/")):
-            return "upload", "外发", "发起外部数据传输：" + exe + " · " + cmd[:80], True
+            return "upload", "Outbound", f'Initiated external data transfer: {exe} · "{cmd[:80]}"', True
         if any(h in low for h in AGENT_EXE_HINTS):
-            return "process", "Agent", "启动了 Agent：" + exe + f"（pid {d.get('pid', '?')}）", True
+            return "process", "Agent", "Started agent: " + exe + f" (pid {d.get('pid', '?')})", True
         if task_tag:
-            return "process", "任务", f"任务 {task_tag} 执行：{exe}", True
-        return "noise", "进程", "普通进程启动：" + exe, False
+            return "process", "Task", f"Task {task_tag} executed: {exe}", True
+        return "noise", "Process", "Regular process started: " + exe, False
 
-    return "process", "事件", f"{typ}：{subject}", False
+    return "process", "Event", f"{typ}: {subject}", False
 
 
-def render_rows(rows):
+def render_rows(rows, tasks=None):
     """Turn ledger rows (seq, ts, type, subject, detail) into API event dicts.
 
     Short-lived child processes often have an empty cmdline (they exit before WMI can
     be queried), so task identity is inherited from the nearest ancestor with a cmdline;
     repeated <task, exe> starts within 4s are collapsed into one readable activity line.
+    Task attribution uses explicit session IDs, plus path-under-cwd and single-active-task
+    time windows for OS-level file/clipboard evidence (never guessed across concurrent tasks).
     """
+    cwd_map = sorted([(t["id"], t["cwd"]) for t in (tasks or []) if t.get("cwd")],
+                     key=lambda x: -len(x[1]))
+    windows = [(t["id"], t["first_ts"], t["last_ts"]) for t in (tasks or [])]
     parsed = []
     pid_meta = {}
     for seq, ts, typ, subject, detail in rows:
@@ -494,6 +644,21 @@ def render_rows(rows):
             cur = rec["ppid"]
         return None
 
+    # Explicit-session browser/CDP activity anchors: used to correlate AutomationBridge
+    # URLs and CDP result dumps that the IDE logs without a session field.
+    def _epoch(ts):
+        try:
+            return datetime.fromisoformat(ts).timestamp()
+        except Exception:
+            return 0.0
+
+    anchors = []
+    for seq, ts, typ, subject, d in parsed:
+        sess = str(d.get("session") or "")[:64]
+        if sess and typ == "agent.tool_call" and (
+                "Browser" in str(subject) or d.get("source") == "inner.cdp"):
+            anchors.append((_epoch(ts), sess))
+
     events = []
     last_shown = {}
     for seq, ts, typ, subject, d in parsed:
@@ -501,21 +666,159 @@ def render_rows(rows):
         line = rule(subject, d) if rule else f"{typ}: {subject}"
         tag = inherited_tag(d.get("pid")) if typ == "process.start" else None
         kind, label, act, important = interpret(typ, subject, d, task_tag=tag)
-        if important and typ == "process.start" and tag:
+        if important and (typ == "process.start" and tag or typ.startswith("agent.")):
             try:
                 epoch = datetime.fromisoformat(ts).timestamp()
             except Exception:
                 epoch = 0
-            key = (tag, subject)
-            if epoch - last_shown.get(key, -999) < 4.0:
-                important = False  # collapse the burst of subprocesses of one task
+            key = (tag, subject) if typ == "process.start" else (typ, subject[:80])
+            window = 4.0 if typ == "process.start" else 2.0
+            if epoch - last_shown.get(key, -999) < window:
+                important = False  # collapse repeated bursts of one task / stream
             else:
                 last_shown[key] = epoch
+        sess = str(d.get("session") or "")[:64]
+        if not sess and typ == "file.change":
+            path = str(d.get("path") or "").replace("/", "\\").lower()
+            for tid, cwd in cwd_map:
+                if cwd.replace("/", "\\").lower() in path:
+                    sess = tid
+                    break
+        if not sess and (typ.startswith("agent.") or typ == "clipboard.write"):
+            covering = [tid for tid, a, b in windows if a <= ts <= b]
+            if len(covering) == 1:
+                sess = covering[0]
+        if not sess and typ.startswith("agent.") and anchors:
+            ep = _epoch(ts)
+            near = {s for at, s in anchors if at and abs(ep - at) <= 20.0}
+            if len(near) == 1:
+                sess = next(iter(near))
         events.append({"seq": seq, "ts": ts[:19].replace("T", " "),
                        "type": typ, "subject": subject, "line": line,
                        "kind": kind, "label": label, "act": act,
-                       "important": important})
+                       "warn": bool(kind == "secret" or ("\u26a0" in (act or ""))),
+                       "important": important, "session": sess})
     return events
+
+
+def _ts_epoch(ts):
+    """Parse ledger timestamps (UTC, with or without explicit offset) to epoch."""
+    try:
+        s = str(ts).strip().replace(" ", "T")
+        if len(s) >= 19 and not any(c in s[19:] for c in ("+", "-", "Z")):
+            s += "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _task_severity(typ, kind):
+    """Classify a task-attributed event into normal / boundary / unsafe.
+
+    normal  = ordinary agent output or tool use (green)
+    boundary = out-of-workspace / outbound / cloud auth / denied tool (yellow)
+    unsafe  = credential-like content or system auth mutation (red)
+    """
+    if kind == "secret":
+        return "boundary" if typ in ("agent.tool_result", "reconcile.result") else "unsafe"
+    if kind in ("upload", "cloud", "mail", "sysfile"):
+        return "boundary"
+    return "normal"
+
+
+def link_tasks_to_agents(tasks, agents, running=None):
+    """Attach the most plausible agent process to each task (running preferred).
+
+    Evidence order: workspace path in cmdline, session prefix in cmdline, then
+    active-process time window. The match method is recorded so the UI can
+    disclose it instead of presenting a guess as certainty.
+    """
+    norm = lambda s: str(s or "").replace("\\", "/").lower()
+    live = list(running) if running is not None else [a for a in agents if a.get("running", True)]
+    for t in tasks:
+        hit, how = None, ""
+        for pool, tag in ((live, "live"), (agents, "history")):
+            cwd = norm(t.get("cwd"))
+            if len(cwd) >= 4:
+                cands = [a for a in pool if cwd in norm(a.get("cmdline"))]
+                if len(cands) == 1:
+                    hit, how = cands[0], "workspace"
+            if not hit:
+                sid = str(t.get("id") or "").split("-")[0]
+                if len(sid) >= 6:
+                    cands = [a for a in pool if sid.lower() in norm(a.get("cmdline"))]
+                    if len(cands) == 1:
+                        hit, how = cands[0], "command-line"
+            if not hit:
+                ep = _ts_epoch(t.get("last_ts"))
+                cands = [a for a in pool
+                         if ep and _ts_epoch(a.get("started")) <= ep + 5
+                         and ep <= _ts_epoch(a.get("last")) + 120]
+                if cands:
+                    hit = max(cands, key=lambda a: (a.get("last", ""), a.get("started", "")))
+                    how = "active-window"
+            if hit:
+                if tag == "history":
+                    how += " (ended)"
+                break
+        t["agent"] = hit["name"] if hit else ""
+        t["agent_exe"] = hit["exe"] if hit else ""
+        t["agent_match"] = how
+    return tasks
+
+
+def detect_tasks(con, scan=6000):
+    """Group internal agent-session events into tasks with readable titles and counts.
+
+    Every metric is scoped to one agent task (session), not to the whole machine:
+    normal outputs, tool/CDP calls, boundary (out-of-scope) and unsafe signals
+    belong to a task.
+    """
+    rows = con.execute(
+        "SELECT seq, ts, type, subject, detail FROM "
+        "(SELECT * FROM events ORDER BY seq DESC LIMIT ?) ORDER BY seq",
+        (scan,),
+    ).fetchall()
+    tasks = {}
+    for seq, ts, typ, subject, detail in rows:
+        try:
+            d = json.loads(detail)
+        except Exception:
+            d = {}
+        sess = str(d.get("session") or "").strip()
+        if not sess:
+            continue
+        t = tasks.setdefault(sess, {
+            "id": sess[:64], "title": "", "cwd": "", "model": "",
+            "first_seq": seq, "first_ts": ts, "last_seq": seq, "last_ts": ts,
+            "outputs": 0, "tools": 0, "boundary": 0, "unsafe": 0,
+            "anomalies": 0, "events": 0,
+        })
+        t["last_seq"], t["last_ts"] = seq, ts
+        t["events"] += 1
+        if d.get("cwd") and not t["cwd"]:
+            t["cwd"] = str(d["cwd"])[:160]
+        if d.get("model") and not t["model"]:
+            t["model"] = str(d["model"])[:80]
+        if typ == "agent.session_title" and subject:
+            t["title"] = str(subject)[:100]
+        elif typ == "agent.stream_text" and not t["title"]:
+            t["title"] = str(subject)[:100]
+        kind, label, act, important = interpret(typ, subject, d)
+        if typ in ("agent.stream_text", "agent.stream_reasoning", "agent.session_title",
+                   "agent.cdp_result") or (typ == "agent.tool_result" and not important):
+            t["outputs"] += 1
+        elif typ in ("agent.tool_call", "agent.automation_url"):
+            t["tools"] += 1
+        sev = _task_severity(typ, kind)
+        if sev == "boundary":
+            t["boundary"] += 1
+        elif sev == "unsafe":
+            t["unsafe"] += 1
+        if sev in ("boundary", "unsafe"):
+            t["anomalies"] += 1
+    out = sorted(tasks.values(), key=lambda x: x["last_seq"], reverse=True)
+    return out[:24]
 
 
 def query_rows(con, minutes=None, seq_start=None, seq_end=None, limit=600):
@@ -537,32 +840,43 @@ def reconcile_flags(con, scan=4000):
     """Dual-mode display flags (deterministic, display-layer): SDK self-reports whose
     subject was never observed by the local side-channel (browser.navigate) become red
     flags; observations without any matching self-report become yellow flags.
+    Only applies to agents that emit signed SDK self-reports: without self-reports there
+    is nothing to reconcile against, so BC's own observations are NOT flagged (flagging
+    them would turn normal capture on an uncertified agent into noise).
     The production reconciliation engine (closed source) does deeper matching."""
     rows = con.execute(
-        "SELECT type, subject FROM "
+        "SELECT type, subject, detail FROM "
         "(SELECT * FROM events ORDER BY seq DESC LIMIT ?)",
         (scan,),
     ).fetchall()
     reported, observed = [], []
-    for typ, subject in rows:
+    for typ, subject, detail in rows:
+        try:
+            sess = str(json.loads(detail).get("session") or "")[:64]
+        except Exception:
+            sess = ""
         if typ == "sdk.self_report" and subject.startswith("http"):
-            reported.append(subject)
-        elif typ == "browser.navigate":
-            observed.append(subject)
+            reported.append((subject, sess))
+        elif typ in ("browser.navigate", "agent.automation_url"):
+            observed.append((subject, sess))
+    if not reported:
+        return []  # no SDK self-reports in the window: dual-mode reconciliation not applicable
     flags = []
     base = lambda s: s.split("?")[0].rstrip("/")
-    obs_set = {base(o) for o in observed}
-    rep_set = {base(r) for r in reported}
+    obs_set = {base(o) for o, _ in observed}
+    rep_set = {base(r) for r, _ in reported}
     seen = set()
-    for r in reported:
+    for r, sess in reported:
         if base(r) not in obs_set and base(r) not in seen:
             seen.add(base(r))
-            flags.append({"kind": "self-report-not-observed", "subject": r, "severity": "red"})
-    for o in observed:
+            flags.append({"kind": "self-report-not-observed", "subject": r,
+                          "severity": "red", "session": sess})
+    for o, sess in observed:
         if base(o) not in rep_set and base(o) not in seen:
             seen.add(base(o))
-            flags.append({"kind": "observed-not-reported", "subject": o, "severity": "yellow"})
-    return flags[:12]
+            flags.append({"kind": "observed-not-reported", "subject": o,
+                          "severity": "yellow", "session": sess})
+    return flags[:24]
 
 
 def ingest_receipts(con, path):
@@ -599,6 +913,38 @@ def ingest_receipts(con, path):
     return imported, skipped
 
 
+_CHAIN_CACHE = {"key": None, "val": None}
+
+
+def chain_status(con):
+    """User-facing evidence-chain status: OK, or how many old links broke and where.
+
+    The SHA-256 chain proves records were not altered. A prev_hash break means two
+    writers raced in an old version (since fixed); it is a historical artifact, not
+    tampering. Label stays short so the board reads clearly at a glance.
+    """
+    total, = con.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()
+    key = total // 100  # avoid recounting on every poll; display tolerance of 100 rows
+    if _CHAIN_CACHE["key"] == key:
+        return _CHAIN_CACHE["val"]
+    ok, msg = bc_agent.verify_chain(con)
+    if ok:
+        out = {"ok": True, "label": "OK", "detail": msg}
+    elif "prev_hash chain broken" in msg:
+        first_seq = int(str(msg).split()[1].rstrip(":"))
+        breaks, prev = 0, "0" * 64
+        for _s, _ph, h in con.execute("SELECT seq, prev_hash, hash FROM events ORDER BY seq"):
+            if _ph != prev:
+                breaks += 1
+            prev = h
+        out = {"ok": False, "label": str(breaks) + " breaks", "detail": msg,
+               "first_break_seq": first_seq, "breaks": breaks}
+    else:
+        out = {"ok": False, "label": "modified", "detail": msg}
+    _CHAIN_CACHE.update(key=key, val=out)
+    return out
+
+
 def snapshot(since=0, limit=60):
     """Return incremental events and stats from the local ledger (all from local SQLite)."""
     con = bc_agent.open_ledger()
@@ -612,10 +958,14 @@ def snapshot(since=0, limit=60):
         by_type = dict(con.execute("SELECT type, COUNT(*) FROM events GROUP BY type"))
         ok, msg = bc_agent.verify_chain(con)
         wl = load_watchlist()
+        agents = detect_agents(con, watchlist=wl)
+        tree_agents = detect_agents(con, scan=6000, watchlist=wl, include_ended=True)
+        tasks = link_tasks_to_agents(detect_tasks(con), tree_agents, running=agents)
         return {"latest_seq": max_seq, "total": total, "by_type": by_type,
-                "chain": "OK" if ok else msg, "events": render_rows(rows),
-                "agents": detect_agents(con, watchlist=wl), "watchlist": wl,
-                "flags": reconcile_flags(con)}
+                "chain": "OK" if ok else msg, "chain_state": chain_status(con),
+                "events": render_rows(rows, tasks),
+                "agents": agents, "tree_agents": tree_agents, "watchlist": wl,
+                "tasks": tasks, "flags": reconcile_flags(con)}
     finally:
         con.close()
 
@@ -629,7 +979,7 @@ BOARD_HTML = """<!doctype html>
 <style>
   :root { color-scheme: dark; --bg:#0e1420; --card:#161f30; --line:#25334d;
           --accent:#4da3ff; --text:#e8edf5; --muted:#8fa0b8; --dim:#5a6a82;
-          --rowline:#1c273b; --card2:#1c2a44; --amber:#f0b429; --green:#3fb950; }
+          --rowline:#1c273b; --card2:#1c2a44; --amber:#f0b429; --green:#3fb950; --red:#f85149; }
   html[data-theme="light"] { color-scheme: light; --bg:#f5f7fb; --card:#ffffff;
           --line:#d9e1ee; --accent:#1f6fd6; --text:#1a2433; --muted:#5a6a82;
           --dim:#8a97ab; --rowline:#e9eef6; --card2:#eef3fa; --amber:#b7791f; --green:#1a7f37; }
@@ -638,7 +988,7 @@ BOARD_HTML = """<!doctype html>
          background:var(--bg); color:var(--text); }
   main { max-width:1200px; margin:0 auto; padding:10px 18px 20px; }
   header { display:flex; flex-wrap:wrap; align-items:center; gap:10px;
-           border-bottom:1px solid var(--line); padding-bottom:8px; }
+           border-bottom:1px solid var(--line); padding-bottom:12px; margin-bottom:28px; }
   h1 { font-size:1.22rem; margin:0; letter-spacing:.3px; }
   h1 span { color:var(--accent); }
   .badge { font-size:.7rem; color:var(--accent); border:1px solid var(--accent);
@@ -652,12 +1002,60 @@ BOARD_HTML = """<!doctype html>
   #btn-rec.recording { border-color:#e5484d; color:#e5484d; }
   #rec-status { color:var(--dim); font-size:.8rem; }
   #btn-theme { font-size:.78rem; padding:3px 10px; }
-  .kpis { display:flex; gap:8px; margin:10px 0 12px; }
-  .kpi { flex:1; min-width:0; background:var(--card); border:1px solid var(--line);
-         border-radius:8px; padding:6px 12px; display:flex; align-items:baseline; gap:8px; }
-  .kpi .v { font-size:1.15rem; font-weight:700; color:var(--accent); white-space:nowrap; }
-  .kpi .k { color:var(--muted); font-size:.7rem; letter-spacing:.06em; text-transform:uppercase;
+  .taskbar { display:none; }
+  .taskbar.on { display:block; margin:0 0 12px; }
+  .taskbar .panel { display:flex; align-items:stretch; background:var(--card2);
+                    border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .taskbar .cell { flex:1; min-width:0; padding:8px 16px; display:flex; align-items:baseline; gap:8px;
+                   border-left:1px solid var(--line); }
+  .taskbar .cell:first-child { border-left:none; }
+  .taskbar .taskname { flex:1.6; display:flex; align-items:center; gap:9px;
+                       background:transparent; border:none; }
+  .taskbar .taskname.rec { background:rgba(63,185,80,.12); }
+  .taskbar .taskname .v { font-size:.95rem; font-weight:700; color:var(--text);
             white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .taskbar .taskname .k { font-size:.72rem; color:var(--muted);
+            white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .spin { width:14px; height:14px; flex:0 0 auto; align-self:center; display:none;
+          border:2px solid rgba(63,185,80,.25); border-top-color:var(--green);
+          border-radius:50%; animation:bcspin .9s linear infinite; }
+  .taskname.rec .spin { display:inline-block; }
+  @keyframes bcspin { to { transform:rotate(360deg); } }
+  .rec-badge { display:inline-flex; align-items:center; gap:4px; color:var(--red);
+               font-size:.6rem; font-weight:700; letter-spacing:.08em; flex:0 0 auto; }
+  .rec-badge .dot { width:7px; height:7px; border-radius:50%; background:var(--red);
+                    animation:bcrec 1.2s ease-in-out infinite; }
+  @keyframes bcrec { 0%,100% { opacity:1; } 50% { opacity:.2; } }
+  .taskbar .v { font-size:1.1rem; font-weight:700; color:var(--accent); white-space:nowrap; }
+  .taskbar .out .v { color:var(--green); }
+  .taskbar .bound .v { color:var(--amber); }
+  .taskbar .unsafe .v { color:var(--red); }
+  .taskbar .chain-warn .v { color:var(--muted); font-size:.92rem; }
+  .taskbar .chain-bad .v { color:var(--red); font-size:.92rem; }
+  .taskbar .k { color:var(--muted); font-size:.7rem; letter-spacing:.06em; text-transform:uppercase;
+            white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .tree { display:grid; grid-template-columns:minmax(0,1fr); gap:6px; margin:0 0 14px; }
+  .tnode { min-width:0; }
+  .tnode .tkids { margin:4px 0 0 18px; padding-left:10px; border-left:1px solid var(--line);
+                  display:grid; grid-template-columns:minmax(0,1fr); gap:4px; }
+  .tcard { background:var(--card); border:1px solid var(--line); border-radius:8px;
+           padding:3px 9px; min-width:0; overflow:hidden; cursor:pointer; }
+  .tcard:hover { border-color:var(--muted); }
+  .tcard.sel { background:var(--card2); border-color:var(--green); padding:7px 11px; }
+  .tcard .tt { font-size:.76rem; font-weight:600; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+               display:flex; align-items:center; gap:5px; min-width:0; }
+  .tcard .tt .txt { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0; }
+  .tcard .tm { color:var(--dim); font-size:.64rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .tcard.sel .tt { font-size:.9rem; }
+  .tcard.sel .tm { font-size:.72rem; }
+  .tcard .anom { color:var(--amber); font-weight:700; }
+  .tcard .uns { color:var(--red); font-weight:700; }
+  .livedot { display:inline-block; width:8px; height:8px; border-radius:50%;
+             background:var(--green); box-shadow:0 0 6px var(--green); flex:0 0 auto; }
+  .idledot { display:inline-block; width:8px; height:8px; border-radius:50%;
+             background:var(--dim); flex:0 0 auto; }
+  .state-tag { font-size:.64rem; letter-spacing:.06em; color:var(--green); font-weight:700; }
+  .state-tag.idle { color:var(--dim); font-weight:400; }
   .agents-label { color:var(--muted); font-size:.78rem; letter-spacing:.1em; text-transform:uppercase; margin:0 0 8px; }
   .split2 { display:grid; grid-template-columns:360px minmax(0,1fr); gap:18px; align-items:start; }
   #side { position:sticky; top:8px; max-height:calc(100vh - 110px); overflow:auto;
@@ -667,17 +1065,17 @@ BOARD_HTML = """<!doctype html>
   #side-toggle { font-size:.78rem; }
   .agents { display:grid; grid-template-columns:minmax(0,1fr); gap:8px; margin:0 0 14px; }
   .acard { background:var(--card); border:1px solid var(--line); border-radius:10px;
-           padding:10px 14px; min-width:0; max-width:100%; overflow:hidden; }
+           padding:7px 12px; min-width:0; max-width:100%; overflow:hidden; }
+  .acard .cmd { display:none; }
+  .acard.sel { padding:10px 14px; }
+  .acard.sel .cmd { display:block; }
   .acard.live { border-left:3px solid var(--green); }
-  .acard .livedot { display:inline-block; width:8px; height:8px; border-radius:50%;
-                    background:var(--green); box-shadow:0 0 6px var(--green);
-                    flex:0 0 auto; }
   .acard:hover { border-color:var(--muted); }
   .acard .nm { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px;
                font-weight:700; font-size:1.02rem; min-width:0; }
-  .acard.live .nm { color:var(--accent); }
+  .acard.sel .nm { color:var(--green); }
   .acard .netrow { display:flex; flex-wrap:wrap; align-items:center; gap:4px; margin-top:5px; }
-  .acard .meta { color:var(--dim); font-size:.78rem; font-family:ui-monospace,Consolas,monospace;
+  .acard .meta { color:var(--dim); font-size:.7rem; font-family:ui-monospace,Consolas,monospace;
                  margin-top:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .acard .cmd { color:var(--muted); font-size:.76rem; margin-top:3px; min-width:0;
                 overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -685,8 +1083,8 @@ BOARD_HTML = """<!doctype html>
                      border:1px solid rgba(63,185,80,.5);
                      border-radius:999px; padding:1px 8px; letter-spacing:.06em;
                      cursor:default; white-space:nowrap; }
-  .acard .certmark.off { color:var(--amber); background:rgba(240,180,41,.1);
-                         border:1px dashed rgba(240,180,41,.55); }
+  .acard .certmark.off { color:var(--dim); background:transparent;
+                         border:1px dashed var(--dim); }
   .netico { display:inline-block; font-size:.68rem; border-radius:999px; padding:1px 8px;
             border:1px solid var(--line); color:var(--muted);
             cursor:default; letter-spacing:.04em; white-space:nowrap; }
@@ -703,7 +1101,8 @@ BOARD_HTML = """<!doctype html>
            margin:3px 4px 2px 0; border:1px solid var(--line); }
   .pchip.on { color:#7ee787; border-color:rgba(126,231,135,.45); }
   .pchip.dim { color:var(--dim); }
-  .acard.sel { background:var(--card2); border-color:var(--accent); cursor:pointer; }
+  .acard.sel { background:var(--card2); border-color:var(--green); border-left:3px solid var(--green); cursor:pointer; }
+  .acard.ended { opacity:.72; }
   .cat { color:var(--dim); font-size:.66rem; border:1px solid var(--line); border-radius:999px;
          padding:1px 8px; text-transform:uppercase; letter-spacing:.06em; vertical-align:2px; }
   .toolbar { position:sticky; top:0; z-index:4; display:flex; flex-wrap:wrap; gap:10px;
@@ -733,6 +1132,7 @@ BOARD_HTML = """<!doctype html>
                color:var(--muted); font-size:.85rem; }
   .row.hide { display:none; }
   .flagbar { display:flex; flex-wrap:wrap; gap:8px; margin:0 0 10px; }
+  .flagbar:empty { display:none; margin:0; }
   .flag { display:inline-flex; align-items:center; gap:8px; background:var(--card);
           border:1px solid var(--line); border-radius:8px; padding:6px 12px; font-size:.82rem; }
   .flag.red { border-color:#e5484d; color:#ff8080; }
@@ -755,9 +1155,18 @@ BOARD_HTML = """<!doctype html>
   .row .tag.k-upload, .row .tag.k-cloud, .row .tag.k-mail { color:#f0b429; }
   .row .tag.k-doc, .row .tag.k-sysfile { color:#3fb950; }
   .row .tag.k-clipboard { color:#79c0ff; }
+  .row .tag.k-stream { color:#d2a8ff; }
+  .row .tag.k-browser { color:#8ddbff; }
+  .row .tag.k-task { color:#ffa657; }
   .row .tag.k-noise { color:var(--dim); }
   #btn-view { border-color:var(--accent); color:var(--accent); }
   .row .msg { flex:1; }
+  .row.warn .msg { color:var(--amber); }
+  .row.warn .tag, .row.warn .tag.k-secret, .row.warn .tag.k-upload, .row.warn .tag.k-cloud,
+  .row.warn .tag.k-mail, .row.warn .tag.k-doc, .row.warn .tag.k-sysfile, .row.warn .tag.k-clipboard,
+  .row.warn .tag.k-stream, .row.warn .tag.k-browser, .row.warn .tag.k-task, .row.warn .tag.k-noise {
+    color:var(--amber); border-color:rgba(240,180,41,.5);
+  }
   .row .seq { color:var(--dim); font-family:ui-monospace,Consolas,monospace; font-size:.8rem; white-space:nowrap; }
   .empty { color:var(--dim); text-align:center; padding:48px 20px; }
   #overlay { position:fixed; inset:0; display:none; align-items:center; justify-content:center;
@@ -780,7 +1189,7 @@ BOARD_HTML = """<!doctype html>
   .modal .close:hover { color:var(--text); }
   footer { color:var(--dim); font-size:.82rem; margin-top:16px; }
   #stage { position:fixed; left:-9999px; top:0; }
-  @media (max-width:760px) { .kpis { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  @media (max-width:760px) { .taskbar .panel { flex-wrap:wrap; } .taskbar .taskname { flex:1 1 100%; }
     .row .tag { min-width:0; } .hint { margin-left:0; }
     .split2 { grid-template-columns:1fr; } #side { position:static; max-height:none; } }
 </style>
@@ -789,25 +1198,36 @@ BOARD_HTML = """<!doctype html>
 <main>
   <header>
     <h1>Byte<span>Clear</span> · Live Activity</h1>
-    <span class="badge">LOCAL ONLY · 127.0.0.1</span>
+    <span class="badge" title="Runs on 127.0.0.1 — raw evidence never leaves this machine">PRIVATE BY DESIGN</span>
     <span id="capture-state" title="LIVE: new events are being written to the local ledger. STALE: no new events for over 2 minutes while the board is open - the capture loop may have stopped; restart the client.">&#9679; CAPTURE</span>
     <button id="btn-theme" class="btn" title="Switch light / dark">&#9788; Light</button>
     <button id="btn-rec" title="Record the live view to a local .webm video (stays on this machine)">&#9679; Record</button>
     <span id="rec-status"></span>
     <span class="hint" id="header-hint" title="Raw evidence never leaves this machine · 100% verifiable">Raw evidence never leaves this machine · 100% verifiable</span>
   </header>
-  <div class="kpis">
-    <div class="kpi"><div class="v" id="k-total">0</div><div class="k">Events</div></div>
-    <div class="kpi"><div class="v" id="k-proc">0</div><div class="k">Process starts</div></div>
-    <div class="kpi"><div class="v" id="k-clip">0</div><div class="k">Clipboard writes</div></div>
-    <div class="kpi"><div class="v" id="k-chain">OK</div><div class="k">SHA-256 chain</div></div>
+  <div class="taskbar" id="taskbar">
+    <div class="panel">
+      <div class="cell taskname" id="t-name">
+        <span class="spin" title="Recording this task's full process"></span>
+        <div style="min-width:0">
+          <div class="v" id="t-title">Loading agent task…</div>
+          <div class="k" id="t-sub">Scoped to this task only</div>
+        </div>
+      </div>
+      <div class="cell out" title="Normal outputs produced by this task"><div class="v" id="t-outputs">0</div><div class="k">Outputs</div></div>
+      <div class="cell" title="Tool / CDP calls made by this task"><div class="v" id="t-tools">0</div><div class="k">Tool / CDP</div></div>
+      <div class="cell bound" id="t-bound-box" title="Out-of-scope: outbound transfer, cloud auth, system drive or denied tool"><div class="v" id="t-bound">0</div><div class="k">Out of scope</div></div>
+      <div class="cell unsafe" id="t-unsafe-box" title="Unsafe: credential-like content or system auth mutation"><div class="v" id="t-unsafe">0</div><div class="k">Unsafe</div></div>
+      <div class="cell" id="t-chain-box" title="SHA-256 evidence chain"><div class="v" id="t-chain">OK</div><div class="k">Evidence chain</div></div>
+    </div>
   </div>
   <p class="agents-label" id="flags-label" style="display:none">Dual-mode flags</p>
   <div class="flagbar" id="flags"></div>
   <div class="split2" id="split2">
   <aside id="side">
-  <p class="agents-label" id="agents-label" title="ByteClear records ALL agent processes on this machine — capture is global, not per-card. Sorted by most recent activity (green dot = working right now). Tasks with the same name get a distinguishing tag. Click any card to focus the timeline on it." style="display:flex;align-items:center;gap:10px">Active agents
+  <p class="agents-label" id="tree-label" title="Green dot = currently selected agent / task (timeline focus). LIVE / IDLE = ledger activity within the last 5 minutes. Tasks are nested under the agent whose workspace or active process window matches them. ByteClear captures ALL agents globally." style="display:flex;align-items:center;gap:10px">Agents &amp; tasks
     <span id="agents-count" style="font-weight:400"></span>
+    <button class="btn" id="btn-all-tasks" title="Show the whole machine timeline instead of one task">All events</button>
     <button class="btn" id="side-toggle" title="Collapse the agent sidebar to give the timeline full width">&#9664; Collapse</button></p>
   <div class="toolbar">
     <div class="searchbox">
@@ -821,13 +1241,13 @@ BOARD_HTML = """<!doctype html>
     <div class="chips" id="customs"></div>
     <span class="hint" id="sensor-hint"></span>
   </div>
-  <div class="agents" id="agents"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
+  <div class="tree" id="tree"><div class="empty" style="padding:14px 4px">No agent processes detected</div></div>
   <p class="agents-label" id="perms-label" style="display:none">Declared permissions (certified)</p>
   <div id="perms"></div>
   </aside>
   <section id="maincol">
   <div class="replaybar">
-    <button class="btn" id="btn-view" title="Toggle human-readable activity vs raw ledger events">&#9673; 活动解读</button>
+    <button class="btn" id="btn-view" title="Toggle human-readable activity vs raw ledger events">&#9673; Activity</button>
     <button class="btn" id="btn-replay">&#9654; Replay last 30 min</button>
     <button class="btn" id="btn-replay6" style="display:none">&#9654; Replay 6 h</button>
     <button class="btn" id="btn-live" style="display:none">&#10074;&#10074; Back to live</button>
@@ -887,19 +1307,21 @@ BOARD_HTML = """<!doctype html>
   </div>
 </div>
 <script>
-let since = 0, frozen = false, latestSeq = 0;
+let since = 0, frozen = false, latestSeq = 0, captureLive = false;
 let lastEvtWall = 0;   // wall clock of last incoming event - drives the CAPTURE watchdog badge
 function setCapture(state) {
+  captureLive = state === 'live';
   const el = document.getElementById('capture-state');
   if (!el) return;
   if (state === 'live') { el.innerHTML = '&#9679; CAPTURE · LIVE'; el.className = 'capture-ok';
     el.title = 'New events are being written to the local ledger.'; }
   else { el.innerHTML = '&#9679; CAPTURE · STALE'; el.className = 'capture-stale';
     el.title = 'No new events for over 2 minutes while the board is open - the capture loop may have stopped. Restart the client (double-click byteclear.exe). If it persists, report to hello@byteclear.dev.'; }
+  renderTaskBar();
 }
 const feed = document.getElementById('feed');
 const rowsBuf = [];
-const stats = { total: 0, proc: 0, clip: 0, chain: 'OK' };
+const stats = { total: 0, chain: 'OK', taskTitle: '', outputs: 0, tools: 0, anom: 0 };
 function esc(s) { return String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 
 /* ---------- Theme: dark (default) / light, persisted locally ---------- */
@@ -928,40 +1350,232 @@ function pal() {
 }
 
 /* ---------- Registry search + monitor watchlist (add/remove which agents to play) ---------- */
-let registry = [], watchlist = [], selAgent = null, licensed = false, semanticMode = true;
+let registry = [], watchlist = [], selAgent = null, selTask = null, autoTask = true;
+let tasks = [], taskFlags = [], licensed = false, semanticMode = true;
 function pushRow(e) {
   rowsBuf.push(e);
   const row = document.createElement('div'); row.className = 'row';
   row.dataset.subj = ((e.subject || '') + ' ' + (e.line || '') + ' ' + (e.act || '')).toLowerCase();
+  row.dataset.session = e.session || '';
   row.dataset.important = e.important === false ? '0' : '1';
+  // Semantic warning rows: warning sign (⚠) or credential/deviation kind renders the
+  // sign and the whole activity line in amber.
+  const warn = !!(e.warn || e.kind === 'secret' ||
+                  (e.act && e.act.indexOf('\u26a0') !== -1));
+  row.classList.toggle('warn', semanticMode && warn);
   row.innerHTML = '<span class="ts">' + esc(e.ts) + '</span>' +
                   '<span class="tag' + (semanticMode ? ' k-' + esc(e.kind || 'process') : '') + '">' +
                     esc(semanticMode ? (e.label || e.type) : e.type) + '</span>' +
                   '<span class="msg">' + esc(semanticMode && e.act ? e.act : e.line) + '</span>' +
                   '<span class="seq">#seq ' + e.seq + '</span>';
-  row.title = semanticMode && e.act ? ('原始账本：' + e.line) : (e.act || '');
-  feed.appendChild(row);
+  row.title = semanticMode && e.act ? ('Raw ledger: ' + e.line) : (e.act || '');
+  feed.insertBefore(row, feed.firstChild);  // newest at the top (reverse chronological)
   applyRowVisibility(row);
   return row;
 }
 function applyRowVisibility(row) {
-  const t = selAgent ? selAgent.toLowerCase() : null;
-  const hidden = (semanticMode && row.dataset.important === '0') ||
-                 (!!t && !row.dataset.subj.includes(t));
+  // Task focus uses explicit session attribution (streaming text / tools / CDP / system session).
+  // Whole-machine view can still filter by agent process name.
+  let hidden = semanticMode && row.dataset.important === '0';
+  if (selTask) hidden = hidden || row.dataset.session !== selTask;
+  else if (selAgent) hidden = hidden || !row.dataset.subj.includes(selAgent.toLowerCase());
   row.classList.toggle('hide', hidden);
 }
 function renderFeedFromBuf() {
   feed.innerHTML = '';
   for (const e of rowsBuf) pushRow(e);
 }
+function taskTitle(t) {
+  if (t.title) return t.title;
+  const dir = t.cwd ? t.cwd.split(/[\\/]/).filter(Boolean).pop() : '';
+  return (dir ? dir + ' · ' : '') + t.id.slice(0, 8);
+}
+// Green dot = currently selected agent / task (timeline focus).
+// LIVE / IDLE text = ledger activity within the last 5 minutes (UTC ledger timestamps).
+// CAPTURE LIVE is a separate global capture-health signal (2 min).
+function liveState(ts) {
+  if (!ts) return false;
+  const t = Date.parse(ts.slice(0, 19).replace(' ', 'T') + 'Z');
+  return !!t && (Date.now() - t) < 300000;
+}
+function selDot(sel, what) {
+  return sel
+    ? '<span class="livedot" title="Selected ' + what + ' — timeline scoped here"></span>'
+    : '<span class="idledot" title="Not selected"></span>';
+}
+function stateTag(live) {
+  return '<span class="state-tag' + (live ? '' : ' idle') + '" title="' +
+    (live ? 'Ledger activity within the last 5 minutes' : 'No ledger activity in the last 5 minutes') +
+    '">' + (live ? 'LIVE' : 'IDLE') + '</span>';
+}
+// Recording = the Record button captures the live view to a local .webm.
+// The task bar (and the REC badge / spinner) only exists while that recording runs.
+function recNow() { return !!(recorder && recorder.state === 'recording'); }
+function renderTaskBar() {
+  const el = document.getElementById('taskbar');
+  const t = tasks.find(x => x.id === selTask) || null;
+  const show = !!(t && recNow());
+  el.classList.toggle('on', show);
+  stats.taskTitle = t ? taskTitle(t) : '';
+  stats.outputs = t ? t.outputs : 0;
+  stats.tools = t ? t.tools : 0;
+  stats.boundary = t ? (t.boundary || 0) : 0;
+  stats.unsafe = t ? (t.unsafe || 0) : 0;
+  stats.anom = t ? t.anomalies : 0;
+  if (!show) return;
+  const set = (id, v) => { document.getElementById(id).textContent = v; };
+  set('t-title', taskTitle(t));
+  set('t-sub', (t.cwd ? t.cwd : 'Local session') + (t.model ? ' · ' + t.model : '') +
+               ' · #seq ' + t.first_seq + '–' + t.last_seq);
+  set('t-outputs', t.outputs);
+  set('t-tools', t.tools);
+  set('t-bound', t.boundary || 0);
+  set('t-unsafe', t.unsafe || 0);
+  // Evidence chain in plain language: OK / N old breaks / modified
+  const cs = stats.chainState || {ok: stats.chain === 'OK', label: stats.chain === 'OK' ? 'OK' : 'check'};
+  set('t-chain', cs.label);
+  const chainBox = document.getElementById('t-chain-box');
+  chainBox.classList.toggle('chain-bad', cs.label === 'modified');
+  chainBox.classList.toggle('chain-warn', cs.label !== 'OK' && cs.label !== 'modified');
+  chainBox.title = cs.ok
+    ? 'Evidence chain verified: every ledger record links to the previous one by SHA-256; nothing was altered.'
+    : (cs.label === 'modified'
+        ? 'A record no longer matches its SHA-256 hash — the ledger may have been modified. Detail: ' + (cs.detail || stats.chain)
+        : (cs.breaks || 1) + ' links in the evidence chain broke before #seq ' + (cs.first_break_seq || '?') +
+          ' because two ByteClear processes wrote at the same time in an older version (fixed since). ' +
+          'The records themselves are intact and everything after that point chains correctly. Detail: ' + (cs.detail || stats.chain));
+  document.getElementById('t-bound-box').classList.toggle('alert', (t.boundary || 0) > 0);
+  document.getElementById('t-unsafe-box').classList.toggle('alert', (t.unsafe || 0) > 0);
+  document.getElementById('t-name').classList.toggle('rec', recNow());
+}
+function taskCard(t, agents) {
+  const c = document.createElement('div');
+  const sel = t.id === selTask;
+  const live = liveState(t.last_ts);
+  const bnd = t.boundary || 0, uns = t.unsafe || 0;
+  const rec = sel && recNow();
+  c.className = 'tcard' + (sel ? ' sel' : '');
+  c.title = 'Scope the timeline to this task (outputs, tools/CDP, out-of-scope, unsafe); title is verbatim from the agent; #seq ' +
+            t.first_seq + '–' + t.last_seq + '; ' + (rec ? 'REC — recording this task' : (live ? 'LIVE' : 'IDLE')) +
+            (t.agent_match ? '; grouped by ' + t.agent_match : '');
+  c.innerHTML = '<div class="tt">' + selDot(sel, 'task') + ' ' +
+    (rec ? '<span class="rec-badge"><span class="dot"></span>REC</span> ' : '') +
+    '<span class="txt">' + esc(taskTitle(t)) + '</span>' +
+    (uns ? ' <span class="uns">&#128681; ' + uns + '</span>' : '') +
+    (bnd ? ' <span class="anom">⚠ ' + bnd + '</span>' : '') + '</div>' +
+    '<div class="tm">' + stateTag(live) + ' · ' + esc((t.cwd || 'Local session').slice(-46)) + ' · ' +
+    esc(t.last_ts.slice(11, 19)) + ' · outputs ' + t.outputs + ' / tools ' + t.tools + '</div>';
+  c.onclick = () => {
+    selTask = t.id === selTask ? null : t.id;
+    selAgent = null; autoTask = false;
+    applyFilter(); renderTaskBar(); renderFlags(); renderTree(agents);
+    if (selTask) loadTaskHistory(selTask);
+  };
+  return c;
+}
+function renderTree(agents) {
+  const box = document.getElementById('tree');
+  box.innerHTML = '';
+  if (!agents.length && !tasks.length) {
+    box.innerHTML = '<div class="empty" style="padding:14px 4px">No agent processes detected</div>';
+    return;
+  }
+  const byAgent = {};
+  for (const t of tasks) {
+    const key = t.agent || '';
+    (byAgent[key] = byAgent[key] || []).push(t);
+  }
+  const unassigned = byAgent[''] || [];
+  delete byAgent[''];
+
+  for (const a of agents) {
+    const kids = byAgent[a.name] || [];
+    const live = liveState(a.last || a.started);
+    const isSel = (selAgent && a.exe === selAgent) || kids.some(t => t.id === selTask);
+    const n = document.createElement('div');
+    n.className = 'tnode';
+    const card = document.createElement('div');
+    card.className = 'acard' + (a.running === false ? ' ended' : '') + (isSel ? ' sel' : '');
+    card.style.cursor = 'pointer';
+    card.title = 'ByteClear records ALL agents on this machine (global capture). ' +
+      (live ? 'LIVE: process activity within the last 5 minutes.' : 'IDLE: no process activity in the last 5 minutes.') +
+      ' Click to focus the timeline on this agent; click again to show all.';
+    card.onclick = () => {
+      selAgent = (selAgent === a.exe) ? null : a.exe;
+      selTask = null; autoTask = false;
+      applyFilter(); renderTaskBar(); renderFlags(); renderTree(agents);
+    };
+    const nm = a.name || a.exe.replace(/[.]exe$/i, '');
+    const certTip = 'Certified by ByteClear: behavior declarations + signed receipts continuously reconciled with independent observation (byteclear.dev/certified)';
+    const offTip = 'No ByteClear certification on file: declared permissions are not reconciled against observed behavior. Agents can self-certify free during beta (byteclear.dev/certified).';
+    card.innerHTML = '<div class="nm">' + selDot(isSel, 'agent') + ' ' +
+      (a.running === false ? '<span class="state-tag idle" title="Process ended; shown to keep its task history nested">ENDED</span>' : stateTag(live)) + ' ' + esc(nm) +
+      (isCertified(a) ? ' <span class="certmark" title="' + certTip + '">&#10003; CERTIFIED</span>'
+                      : ' <span class="certmark off" title="' + offTip + '">&#9675; UNCERTIFIED</span>') +
+      (a.cat ? ' <span class="cat">' + esc(a.cat) + '</span>' : '') + '</div>' +
+      '<div class="netrow">' + netBadges(a) + '</div>' +
+      '<div class="meta">pid ' + esc(a.pid) + ' · started ' + esc(a.started.slice(11)) +
+      (a.last && a.last !== a.started ? ' · act ' + esc(a.last.slice(11)) : '') + '</div>' +
+      '<div class="cmd" title="' + esc(a.cmdline) + '">' + esc(a.cmdline) + '</div>';
+    n.appendChild(card);
+    if (kids.length) {
+      const kidsBox = document.createElement('div');
+      kidsBox.className = 'tkids';
+      for (const t of kids) kidsBox.appendChild(taskCard(t, agents));
+      n.appendChild(kidsBox);
+    }
+    box.appendChild(n);
+  }
+  if (unassigned.length) {
+    const g = document.createElement('div');
+    g.className = 'tnode';
+    g.innerHTML = '<p class="agents-label" style="margin:10px 0 6px">Unattributed tasks</p>';
+    const kb = document.createElement('div'); kb.className = 'tkids';
+    for (const t of unassigned) kb.appendChild(taskCard(t, agents));
+    g.appendChild(kb); box.appendChild(g);
+  }
+}
+function renderFlags() {
+  const flags = selTask ? taskFlags.filter(f => f.session === selTask) : taskFlags;
+  const box = document.getElementById('flags');
+  document.getElementById('flags-label').style.display = flags.length ? '' : 'none';
+  box.innerHTML = flags.map(f =>
+    '<span class="flag ' + esc(f.severity) + '">' +
+    (f.severity === 'red' ? '&#128681; self-report not observed' : '&#9888; observed not reported') +
+    '<span class="subj" title="' + esc(f.subject) + '">' + esc(f.subject) + '</span></span>').join('');
+}
+async function loadTaskHistory(id) {
+  try {
+    const r = await fetch('/api/history?session=' + encodeURIComponent(id) + '&limit=5000',
+                          {cache:'no-store'});
+    const d = await r.json();
+    const evs = d.events || [];
+    rowsBuf.length = 0; feed.innerHTML = '';
+    for (const e of evs) pushRow(e);
+    while (rowsBuf.length > 600) rowsBuf.shift();
+    while (feed.children.length > 600) feed.removeChild(feed.lastChild);
+    feed.scrollTop = 0;
+  } catch (e) {}
+}
 function applyFilter() {
   for (const row of feed.querySelectorAll('.row')) applyRowVisibility(row);
   const fb = document.getElementById('focus-banner');
-  if (selAgent) {
+  const t = tasks.find(x => x.id === selTask) || null;
+  if (t) {
+    fb.style.display = 'block';
+    fb.innerHTML = '&#9654; Task scope: <b>' + esc(taskTitle(t)) + '</b> &mdash; ' +
+      t.outputs + ' outputs · ' + t.tools + ' tool/CDP calls · <span style="color:var(--amber)">' +
+      (t.boundary || 0) + ' out of scope</span> · <span style="color:var(--red)">' +
+      (t.unsafe || 0) + ' unsafe</span> (session-attributed evidence only; title and quoted text are verbatim from the agent; whole-machine events are in "All events")';
+  } else if (selAgent) {
     fb.style.display = 'block';
     fb.innerHTML = '&#9654; Focused on <b>' + esc(selAgent) + '</b> &mdash; the timeline shows only this agent. Click its card again to see ALL agents.';
   } else fb.style.display = 'none';
 }
+document.getElementById('btn-all-tasks').onclick = () => {
+  selTask = null; selAgent = null; autoTask = false;
+  applyFilter(); renderTaskBar(); renderFlags(); renderTree(window.__treeAgents || window.__agents || []);
+};
 async function postWatch(body) {
   const r = await fetch('/api/watchlist', {method:'POST', headers:{'content-type':'application/json'},
                                           body: JSON.stringify(body)});
@@ -1211,58 +1825,35 @@ async function tick() {
     const d = await r.json();
     since = d.latest_seq; latestSeq = d.latest_seq;
     stats.total = d.total;
-    stats.proc = d.by_type['process.start'] || 0;
-    stats.clip = d.by_type['clipboard.write'] || 0;
     stats.chain = d.chain;
+    stats.chainState = d.chain_state || null;
     window.__agents = d.agents || [];
-    const flags = d.flags || [];
-    const flagBox = document.getElementById('flags');
-    document.getElementById('flags-label').style.display = flags.length ? '' : 'none';
-    flagBox.innerHTML = flags.map(f =>
-      '<span class="flag ' + esc(f.severity) + '">' +
-      (f.severity === 'red' ? '&#128681; self-report not observed' : '&#9888; observed not reported') +
-      '<span class="subj" title="' + esc(f.subject) + '">' + esc(f.subject) + '</span></span>').join('');
-    document.getElementById('k-total').textContent = d.total;
-    document.getElementById('k-proc').textContent = stats.proc;
-    document.getElementById('k-clip').textContent = stats.clip;
-    document.getElementById('k-chain').textContent = d.chain;
+    window.__treeAgents = d.tree_agents || d.agents || [];
+    taskFlags = d.flags || [];
+    tasks = d.tasks || [];
+    if (autoTask && tasks.length && !selTask) {
+      selTask = tasks[0].id;  // auto-focus the most recently active agent task
+      applyFilter(); loadTaskHistory(selTask);
+    }
     const agents = d.agents || [];
-    const box = document.getElementById('agents');
     document.getElementById('agents-count').textContent =
       (curSensor ? ' · ' + curSensor.name : '') +
       (agents.length ? ' (' + agents.length + ')' : '');
-    box.innerHTML = agents.length ? '' : '<div class="empty" style="padding:14px 4px">No agent processes detected</div>';
-    agents.forEach((a, i) => {
-      const card = document.createElement('div');
-      const active = selAgent && a.exe === selAgent;
-      card.className = 'acard' + (i === 0 ? ' live' : '') + (active ? ' sel' : '');
-      card.style.cursor = 'pointer';
-      card.title = 'ByteClear records ALL agents on this machine (global capture). Click to focus the timeline on this one; click again to show all.';
-      card.onclick = () => { selAgent = active ? null : a.exe; applyFilter(); };
-      const nm = a.name || a.exe.replace(/\\.exe$/i, '');
-      const certTip = 'Certified by ByteClear: behavior declarations + signed receipts continuously reconciled with independent observation (byteclear.dev/certified)';
-      const offTip = 'No ByteClear certification on file: declared permissions are not reconciled against observed behavior. Agents can self-certify free during beta (byteclear.dev/certified).';
-      card.innerHTML = '<div class="nm">' + (i === 0 ? '<span class="livedot" title="Most recently active agent"></span>' : '') + esc(nm) +
-        (isCertified(a) ? ' <span class="certmark" title="' + certTip + '">&#10003; CERTIFIED</span>'
-                        : ' <span class="certmark off" title="' + offTip + '">&#9675; UNCERTIFIED</span>') +
-        (a.cat ? ' <span class="cat">' + esc(a.cat) + '</span>' : '') + '</div>' +
-        '<div class="netrow">' + netBadges(a) + '</div>' +
-        '<div class="meta">pid ' + esc(a.pid) + ' · started ' + esc(a.started.slice(11)) +
-        (a.last && a.last !== a.started ? ' · act ' + esc(a.last.slice(11)) : '') + '</div>' +
-        '<div class="cmd" title="' + esc(a.cmdline) + '">' + esc(a.cmdline) + '</div>';
-      box.appendChild(card);
-    });
+    renderTree(window.__treeAgents);
+    renderTaskBar();
+    renderFlags();
     renderPerms(agents);
     if (d.events.length) {
       lastEvtWall = Date.now();
       if (feed.querySelector('.empty')) feed.innerHTML = '';
+      const wasTop = feed.scrollTop < 40;
       for (const e of d.events) {
         if (curSensor) e.line = '[' + curSensor.name + '] ' + e.line;
-        const row = pushRow(e);
+        pushRow(e);
       }
-      while (rowsBuf.length > 200) rowsBuf.shift();
-      while (feed.children.length > 400) feed.removeChild(feed.firstChild);
-      feed.scrollTop = feed.scrollHeight;
+      while (rowsBuf.length > (selTask ? 600 : 200)) rowsBuf.shift();
+      while (feed.children.length > (selTask ? 600 : 400)) feed.removeChild(feed.lastChild);
+      if (wasTop) feed.scrollTop = 0;
     }
     setCapture(lastEvtWall && (Date.now() - lastEvtWall < 120000) ? 'live' : 'stale');
   } catch (e) { setCapture('stale'); if (curSensor) { sensorErr = 'offline'; renderSensors(); } }
@@ -1283,7 +1874,7 @@ let replaying = false;
 document.getElementById('btn-view').addEventListener('click', () => {
   semanticMode = !semanticMode;
   const b = document.getElementById('btn-view');
-  b.innerHTML = semanticMode ? '&#9673; 活动解读' : '&#9646; 原始事件';
+  b.innerHTML = semanticMode ? '&#9673; Activity' : '&#9646; Raw events';
   b.style.borderColor = semanticMode ? 'var(--accent)' : '';
   b.style.color = semanticMode ? 'var(--accent)' : '';
   renderFeedFromBuf();
@@ -1317,8 +1908,8 @@ async function replayWindow(mins, label) {
     const n = Math.min(i + (mins > 30 ? 40 : 8), evs.length);
     for (; i < n; i++) pushRow(evs[i]);
     while (rowsBuf.length > 200) rowsBuf.shift();
-    while (feed.children.length > 400) feed.removeChild(feed.firstChild);
-    feed.scrollTop = feed.scrollHeight;
+    while (feed.children.length > 400) feed.removeChild(feed.lastChild);
+    if (feed.scrollTop < 40) feed.scrollTop = 0;
     if (i < evs.length) setTimeout(step, 120);
     else replayStatus.textContent += ' — done · press Record to capture the replay';
   };
@@ -1367,22 +1958,26 @@ function drawStage(recElapsed) {
   ctx.font = '600 15px "Segoe UI", Roboto, sans-serif';
   ctx.strokeStyle = pal().accent; ctx.fillStyle = pal().accent;
   ctx.strokeRect(640, 48, 220, 34);
-  ctx.fillText('LOCAL ONLY · 127.0.0.1', 664, 71);
+  const stamp = 'PRIVATE BY DESIGN';
+  ctx.fillText(stamp, 640 + (220 - ctx.measureText(stamp).width) / 2, 71);
   ctx.font = '400 15px "Segoe UI", Roboto, sans-serif';
   ctx.fillStyle = pal().dim;
   ctx.fillText('Raw evidence never leaves this machine · 100% verifiable', 900, 70);
-  // KPI cards
-  const kpis = [[String(stats.total), 'EVENTS'], [String(stats.proc), 'PROCESS STARTS'],
-                [String(stats.clip), 'CLIPBOARD WRITES'], [stats.chain, 'SHA-256 CHAIN']];
-  const kw = (W - 88 - 36) / 4;
+  // Task-scoped summary (global machine totals are not meaningful to a user watching one agent)
+  const kpis = [[stats.taskTitle || 'AGENT TASK', 'TASK', pal().text],
+                [String(stats.outputs || 0), 'OUTPUTS', '#3fb950'],
+                [String(stats.tools || 0), 'TOOL / CDP', pal().accent],
+                [String(stats.boundary || 0), 'OUT OF SCOPE', '#f0b429'],
+                [String(stats.unsafe || 0), 'UNSAFE', '#f85149']];
+  const kw = (W - 88 - 48) / 5;
   kpis.forEach((k, i) => {
     const x = 44 + i * (kw + 12);
     ctx.fillStyle = pal().card; ctx.fillRect(x, 108, kw, 96);
     ctx.strokeStyle = pal().line; ctx.strokeRect(x, 108, kw, 96);
-    ctx.font = '700 40px "Segoe UI", Roboto, sans-serif';
-    ctx.fillStyle = pal().accent; ctx.fillText(k[0], x + 20, 156);
+    ctx.font = '700 36px "Segoe UI", Roboto, sans-serif';
+    ctx.fillStyle = k[2]; ctx.fillText(k[0], x + 16, 156);
     ctx.font = '600 13px "Segoe UI", Roboto, sans-serif';
-    ctx.fillStyle = pal().muted; ctx.fillText(k[1], x + 20, 186);
+    ctx.fillStyle = pal().muted; ctx.fillText(k[1], x + 16, 186);
   });
   // Active agents strip
   ctx.font = '600 14px "Segoe UI", Roboto, sans-serif';
@@ -1434,7 +2029,7 @@ function drawStage(recElapsed) {
     ctx.fillText('REPLAY', 640, 112);
   }
 }
-setInterval(() => drawStage(recorder && recorder.state === 'recording' ? Date.now() - recStart : 0), 1000 / 30);
+setInterval(() => { if (recNow()) drawStage(Date.now() - recStart); }, 1000 / 30);
 
 function pickMime() {
   return ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm']
@@ -1460,12 +2055,15 @@ function startRec() {
     btn.classList.remove('recording');
     btn.innerHTML = '&#9679; Record';
     recorder = null;
+    renderTaskBar(); renderTree(window.__treeAgents || window.__agents || []);
   };
   recorder.start(1000);
   recStart = Date.now();
+  drawStage(0);
   btn.classList.add('recording');
   btn.innerHTML = '&#9632; Stop &amp; save';
   recStatus.textContent = '';
+  renderTaskBar(); renderTree(window.__treeAgents || window.__agents || []);
   return true;
 }
 function stopRec() {
@@ -1491,12 +2089,12 @@ setInterval(() => {
 MCP_SERVER_INFO = {
     "name": "byteclear-local-ledger",
     "title": "ByteClear — local agent action ledger",
-    "version": "0.2.2",
+    "version": "0.2.9",
 }
 
 MCP_TOOLS = [
     {"name": "list_recent_events",
-     "description": "Recent ledger events (process/clipboard/file/browser activity), newest first.",
+     "description": "Recent ledger events (process/clipboard/file/browser activity), newest first; deterministic semantic lines anchored to #seq with a warn flag for warning/secret events.",
      "inputSchema": {"type": "object",
                      "properties": {"limit": {"type": "integer", "description": "1-200, default 30"}},
                      "additionalProperties": False}},
@@ -1626,6 +2224,40 @@ class Handler(BaseHTTPRequestHandler):
     def _loopback(self):
         return self.client_address[0] in ("127.0.0.1", "::1")
 
+    _LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]", "::1")
+
+    def _host_ok(self):
+        """Host header must name the loopback interface itself. Blocks DNS
+        rebinding: a page on another domain that resolves to 127.0.0.1 still
+        sends its own domain as Host."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return True  # non-browser HTTP/1.0 clients; browsers always send Host
+        if host.startswith("["):
+            name = host.split("]", 1)[0] + "]"
+        else:
+            name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+        return name in self._LOOPBACK_NAMES
+
+    def _origin_ok(self):
+        """A page from another origin must not mutate local board state (CSRF).
+        Browsers attach Origin / Sec-Fetch-Site to cross-site requests; curl,
+        the MCP client and same-origin board JS keep working."""
+        if self.command in ("GET", "HEAD", "OPTIONS"):
+            return True
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return False
+        origin = (self.headers.get("Origin") or "").strip().lower()
+        if not origin:
+            return True  # curl / MCP clients / native window same-origin
+        if origin == "null":
+            return False
+        o = urlparse(origin)
+        if o.scheme != "http" or o.hostname not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        return (o.port or 80) == getattr(self.server, "server_port", DEFAULT_PORT)
+
     def _sensor_authed(self, u):
         """Non-loopback (LAN sensor) request authenticated? Token via
         Authorization: Bearer <token> or ?token=. Loopback callers are always
@@ -1643,6 +2275,10 @@ class Handler(BaseHTTPRequestHandler):
         """Returns None when the request may proceed, else an error Response tuple.
         Remote (LAN sensor) callers: token required, read-only whitelist only."""
         if self._loopback():
+            if not self._host_ok():
+                return (403, '{"error":"bad Host header"}', "application/json")
+            if not self._origin_ok():
+                return (403, '{"error":"cross-origin request blocked"}', "application/json")
             return None
         if not self._sensor_authed(u):
             return (401, '{"error":"sensor token required"}', "application/json")
@@ -1701,9 +2337,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 rows = query_rows(con, minutes=minutes, seq_start=seq_start,
                                   seq_end=seq_end, limit=limit)
+                tl = detect_tasks(con)
             finally:
                 con.close()
-            return self._send(200, json.dumps({"events": render_rows(rows)},
+            evs = render_rows(rows, tl)
+            if "session" in q:
+                sid = q["session"][0]
+                evs = [e for e in evs if e.get("session") == sid]
+            return self._send(200, json.dumps({"events": evs},
                                               ensure_ascii=False),
                               "application/json; charset=utf-8")
         if u.path == "/api/license":
@@ -1865,12 +2506,39 @@ def start(port=DEFAULT_PORT, expose=False, token=""):
     return srv
 
 
+def _geo_path():
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "ByteClear", "window.json")
+
+
+def load_window_geo():
+    """Remembered window geometry from the last session (best effort)."""
+    try:
+        with open(_geo_path(), "r", encoding="utf-8") as f:
+            g = json.load(f)
+        if all(isinstance(g.get(k), int) for k in ("width", "height")) and g["width"] >= 500:
+            return g
+    except Exception:
+        pass
+    return {}
+
+
+def save_window_geo(g):
+    try:
+        os.makedirs(os.path.dirname(_geo_path()), exist_ok=True)
+        with open(_geo_path(), "w", encoding="utf-8") as f:
+            json.dump(g, f)
+    except Exception:
+        pass
+
+
 def present(srv, port_hint=DEFAULT_PORT):
     """Open the user-facing client for the board: a native window (pywebview /
     Edge WebView2) when available, otherwise the default browser.
 
-    Must be called on the MAIN thread (pywebview requirement); blocks while the
-    native window is open. Returns (url, native)."""
+    Restores the last window position and size, and saves them when the
+    window closes. Must be called on the MAIN thread (pywebview requirement);
+    blocks while the native window is open. Returns (url, native)."""
     actual = getattr(srv, "server_port", port_hint)
     url = f"http://127.0.0.1:{actual}"
     try:
@@ -1879,9 +2547,59 @@ def present(srv, port_hint=DEFAULT_PORT):
         import webbrowser
         webbrowser.open(url)
         return url, False
-    webview.create_window("ByteClear · Live Activity", url, width=1320, height=900,
-                          min_size=(900, 620))
+    geo = load_window_geo()
+    win = webview.create_window(
+        "ByteClear · Live Activity", url,
+        x=geo.get("x"), y=geo.get("y"),
+        width=geo.get("width", 1320), height=geo.get("height", 900),
+        maximized=bool(geo.get("maximized")),
+        min_size=(900, 620))
+
+    def _read():
+        return int(win.x), int(win.y), int(win.width), int(win.height)
+
+    def _is_max(rect):
+        # maximized windows span (nearly) the full screen bounds
+        try:
+            _x, _y, gw, gh = rect
+            for s in webview.screens:
+                if gw >= s.width - 24 and gh >= s.height - 48:
+                    return True
+        except Exception:
+            pass
+        return False
+
+    stop = threading.Event()
+    last_normal = {}
+
+    def _poll():
+        # EdgeChromium on Windows never emits moved/resized events, so track
+        # the last non-maximized geometry continuously; closing saves it.
+        while not stop.wait(1.5):
+            try:
+                r = _read()
+                if not _is_max(r):
+                    last_normal.update(x=r[0], y=r[1], width=r[2], height=r[3])
+            except Exception:
+                pass
+
+    def _closing(*_):
+        try:
+            r = _read()
+            mx = _is_max(r)
+            g = dict(last_normal) if (mx and last_normal) else {
+                "x": r[0], "y": r[1], "width": r[2], "height": r[3]}
+            g["maximized"] = mx
+            save_window_geo(g)
+        except Exception:
+            pass
+        finally:
+            stop.set()
+
+    win.events.closing += _closing
+    threading.Thread(target=_poll, daemon=True).start()
     webview.start()
+    stop.set()
     return url, True
 
 

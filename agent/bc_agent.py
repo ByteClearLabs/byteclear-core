@@ -63,14 +63,22 @@ def append_event(con, ev):
     typ = ev["type"]
     subject = ev["subject"]
     detail = json.dumps(ev.get("detail", {}), ensure_ascii=False, sort_keys=True)
-    prev = tail_hash(con)
-    payload = f"{ts}|{typ}|{subject}|{detail}|{prev}"
-    h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
-    con.execute(
-        "INSERT INTO events (ts, type, subject, detail, prev_hash, hash) VALUES (?,?,?,?,?,?)",
-        (ts, typ, subject, detail, prev, h),
-    )
-    con.commit()
+    # Serialize writers: multiple ByteClear processes (client + sensor + test)
+    # may append to the same ledger; a read-then-insert without IMMEDIATE lock
+    # breaks the prev_hash chain under concurrency.
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        prev = tail_hash(con)
+        payload = f"{ts}|{typ}|{subject}|{detail}|{prev}"
+        h = hashlib.sha256(payload.encode("utf-8")).hexdigest()
+        con.execute(
+            "INSERT INTO events (ts, type, subject, detail, prev_hash, hash) VALUES (?,?,?,?,?,?)",
+            (ts, typ, subject, detail, prev, h),
+        )
+        con.commit()
+    except Exception:
+        con.rollback()
+        raise
     return h
 
 
@@ -104,6 +112,16 @@ RULES = {
     "reconcile.result": lambda subject, d: f"Reconciliation completed ({subject})"
         + (": " + ", ".join(f"{f['severity']} flag: {f['kind'].replace('-', ' ')}" for f in d.get("flags", [])[:3])
            if d.get("flags") else ": no deviations"),
+    "agent.stream_text": lambda subject, d: f"Agent output: {str(d.get('preview', ''))[:120]}",
+    "agent.stream_reasoning": lambda subject, d: f"Agent reasoning: {str(d.get('preview', ''))[:120]}",
+    "agent.tool_call": lambda subject, d: f"Tool call {subject}"
+        + (f" · {str(d.get('args', ''))[:100]}" if d.get("args") else ""),
+    "agent.tool_result": lambda subject, d: f"Tool result {subject} ({d.get('status', '')}): {str(d.get('preview', ''))[:100]}",
+    "agent.automation_url": lambda subject, d: f"Automation URL {subject}",
+    "agent.session_title": lambda subject, d: f"Agent session title: {subject}",
+    "agent.system_session": lambda subject, d: f"System session {subject}"
+        + (f": {d.get('from', '')} → {d.get('to', '')}" if d.get("to") else ""),
+    "agent.cdp_result": lambda subject, d: f"CDP evaluation {subject} ({d.get('bytes', '?')} bytes)",
 }
 
 
@@ -168,28 +186,38 @@ def enrich_cmdline(cx, pid):
     return ""
 
 
-def wmi_watch(q, kind, wmi_class):
+def wmi_watch(q, kind, wmi_class, rotate=300):
+    """Long-lived watcher thread; reconnects the WMI subscription every `rotate`
+    seconds so a silently expired subscription cannot stop capture for good.
+    Started once per process (see capture()), so rotating does not leak threads."""
     pythoncom.CoInitialize()
-    cx = wmi_lib.WMI()
-    w = cx.watch_for(notification_type="Creation", wmi_class=wmi_class, delay_secs=1)
     while True:
         try:
-            ev = w()
+            cx = wmi_lib.WMI()
+            w = cx.watch_for(notification_type="Creation", wmi_class=wmi_class, delay_secs=1)
+            deadline = time.time() + rotate
+            while time.time() < deadline:
+                try:
+                    ev = w(1000)  # timeout in ms so the rotation check stays responsive
+                except wmi_lib.x_wmi_timed_out:
+                    continue
+                except Exception:
+                    time.sleep(1)
+                    continue
+                pid = int(ev.ProcessID)
+                name = ev.ProcessName
+                if kind == "stop":
+                    q.put({"ts": now_iso(), "type": "process.stop",
+                           "subject": f"pid={pid} {name}",
+                           "detail": {"pid": pid, "exit_status": getattr(ev, "ExitStatus", "")}})
+                else:
+                    q.put({"ts": now_iso(), "type": "process.start",
+                           "subject": name,
+                           "detail": {"pid": pid,
+                                      "parent_pid": int(getattr(ev, "ParentProcessID", 0)),
+                                      "cmdline": enrich_cmdline(cx, pid)}})
         except Exception:
-            time.sleep(1)
-            continue
-        pid = int(ev.ProcessID)
-        name = ev.ProcessName
-        if kind == "stop":
-            q.put({"ts": now_iso(), "type": "process.stop",
-                   "subject": f"pid={pid} {name}",
-                   "detail": {"pid": pid, "exit_status": getattr(ev, "ExitStatus", "")}})
-        else:
-            q.put({"ts": now_iso(), "type": "process.start",
-                   "subject": name,
-                   "detail": {"pid": pid,
-                              "parent_pid": int(getattr(ev, "ParentProcessID", 0)),
-                              "cmdline": enrich_cmdline(cx, pid)}})
+            time.sleep(2)
 
 
 def clipboard_watch(q):
@@ -202,17 +230,26 @@ def clipboard_watch(q):
             continue
         last = cur
         content = ""
+        opened = False
+        for _ in range(5):  # the foreground app may hold the clipboard briefly
+            try:
+                win32clipboard.OpenClipboard()
+                opened = True
+                break
+            except Exception:
+                time.sleep(0.05)
+        if not opened:
+            continue
         try:
-            win32clipboard.OpenClipboard()
             if win32clipboard.IsClipboardFormatAvailable(win32clipboard.CF_UNICODETEXT):
                 content = str(win32clipboard.GetClipboardData(win32clipboard.CF_UNICODETEXT) or "")
-            win32clipboard.CloseClipboard()
         except Exception:
+            content = ""
+        finally:
             try:
                 win32clipboard.CloseClipboard()
             except Exception:
                 pass
-            continue
         if not content:
             continue
         q.put({"ts": now_iso(), "type": "clipboard.write", "subject": "clipboard",
@@ -261,24 +298,45 @@ def file_watch(q, root):
 
 HOT_DIRS = ("Desktop", "Documents", "Downloads")
 
+_CAP_Q = None
+_CAP_WATCHED = []
+_CAP_LOCK = threading.Lock()
+
+
+def _watchers():
+    """Start the long-lived capture watchers exactly once per process.
+
+    capture(seconds) is called in a rotation loop by the live client; starting
+    fresh WMI/clipboard/file watcher threads on every rotation leaked threads
+    and WMI subscriptions (dozens of clipboard pollers racing OpenClipboard on
+    the shared clipboard). Threads now live for the process lifetime; the queue
+    keeps buffering events while a capture window is not being drained."""
+    global _CAP_Q
+    with _CAP_LOCK:
+        if _CAP_Q is not None:
+            return _CAP_Q
+        q = queue.Queue()
+        threading.Thread(target=wmi_watch, args=(q, "start", "Win32_ProcessStartTrace"), daemon=True).start()
+        threading.Thread(target=wmi_watch, args=(q, "stop", "Win32_ProcessStopTrace"), daemon=True).start()
+        threading.Thread(target=clipboard_watch, args=(q,), daemon=True).start()
+        home = os.environ.get("USERPROFILE", "")
+        watched = []
+        for d in HOT_DIRS:
+            root = os.path.join(home, d)
+            if os.path.isdir(root):
+                threading.Thread(target=file_watch, args=(q, root), daemon=True).start()
+                watched.append(d)
+        _CAP_WATCHED[:] = watched
+        _CAP_Q = q
+        return q
+
 
 def capture(seconds):
     require_admin()
     con = open_ledger()
-    q = queue.Queue()
+    q = _watchers()
 
-    threading.Thread(target=wmi_watch, args=(q, "start", "Win32_ProcessStartTrace"), daemon=True).start()
-    threading.Thread(target=wmi_watch, args=(q, "stop", "Win32_ProcessStopTrace"), daemon=True).start()
-    threading.Thread(target=clipboard_watch, args=(q,), daemon=True).start()
-    home = os.environ.get("USERPROFILE", "")
-    watched = []
-    for d in HOT_DIRS:
-        root = os.path.join(home, d)
-        if os.path.isdir(root):
-            threading.Thread(target=file_watch, args=(q, root), daemon=True).start()
-            watched.append(d)
-
-    print(f"[cap] Kernel event subscriptions active (admin mode, no driver signature) + clipboard + hot folders ({', '.join(watched)})")
+    print(f"[cap] Kernel event subscriptions active (admin mode, no driver signature) + clipboard + hot folders ({', '.join(_CAP_WATCHED)})")
     print(f"[cap] Capturing {seconds}s, ledger={LEDGER_DB} (raw events stay on this machine)")
     deadline = time.time() + seconds
     n = 0
