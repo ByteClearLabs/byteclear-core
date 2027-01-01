@@ -174,6 +174,46 @@ def max_window_min():
     return LICENSED_WINDOW_MIN if license_state().get("licensed") else FREE_WINDOW_MIN
 
 
+def _task_tag(cmdline):
+    """Derive a short distinguishing label from a process command line (script name,
+    deepest non-exe path segment, or first non-flag token)."""
+    toks = [t.strip('"\'') for t in str(cmdline or '').split() if t.strip('"\'')]
+    common = {'bin', 'app', 'resources', 'system32', 'windows', 'programs',
+              'local', 'users', 'administrator', 'temp', 'node_modules'}
+
+    def clean(s):
+        s = s.strip('()[]{}\'",;:')
+        for p in ('$(', '$(<', '$(<<'):
+            if s.startswith(p):
+                s = s[len(p):]
+        return s.strip()
+
+    for t in toks:  # pass 1: path-like tokens (script / project dir), flags with =value
+        if len(t) <= 3 and t[0] in '-/':
+            continue  # short flags like -c, /c
+        if '=' in t and t.split('=', 1)[0].startswith('-'):
+            t = t.split('=', 1)[1]
+        norm = t.replace('/', '\\')
+        if '\\' not in norm:
+            continue  # bare tokens handled in pass 2
+        segs = [s for s in norm.split('\\') if s and s != 'C:' and not s.startswith('@')]
+        if segs and clean(segs[-1]).lower().endswith('.exe'):
+            continue  # this token IS the executable — skip entirely
+        for cand in reversed(segs):
+            cand = clean(cand)
+            low = cand.lower()
+            if not cand or low.endswith('.exe') or low in common:
+                continue
+            return cand[:28]
+    for t in toks:  # pass 2: bare tokens
+        if t.startswith('-') or t.startswith('/'):
+            continue
+        c = clean(t)
+        if c and len(c) > 1 and not c.lower().endswith('.exe'):
+            return c[:28]
+    return None
+
+
 def detect_agents(con, scan=4000, watchlist=None, custom=None):
     """Return currently-running agent-like processes derived from process start/stop events.
 
@@ -182,6 +222,8 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
     User-declared custom rules (marker keyword -> display name) match first, so any
     third-party agent can be labeled without vendor cooperation; the built-in
     registry runs next; processes matching neither are not listed.
+    Agents are sorted by their most recent ledger activity (live work first); tasks
+    sharing a display name get a distinguishing tag from their command line.
     """
     if custom is None:
         custom = load_custom_agents()
@@ -191,6 +233,7 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
         (scan,),
     ).fetchall()
     running = {}
+    last_seen = {}
     for seq, ts, typ, subject, detail in rows:
         try:
             d = json.loads(detail)
@@ -200,6 +243,8 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
         if pid is None and subject.startswith("pid="):
             pid = subject.split()[0][3:]
         pid = str(pid)
+        if pid and pid != "None":
+            last_seen[pid] = ts
         if typ == "process.start":
             exe = subject[4:].strip() if subject.startswith("pid=") else subject.strip()
             cmdline = str(d.get("cmdline", ""))
@@ -215,7 +260,25 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
                             "name": reg["name"], "cat": reg["cat"]}
         elif typ == "process.stop":
             running.pop(pid, None)
-    agents = sorted(running.values(), key=lambda a: a["started"], reverse=True)[:8]
+    for a in running.values():
+        last = last_seen.get(a["pid"])
+        a["last"] = (last or a["started"])[:19].replace("T", " ")
+    agents = sorted(running.values(),
+                    key=lambda a: (a["last"], a["started"]), reverse=True)[:8]
+    namec = {}
+    for a in agents:
+        namec[a["name"]] = namec.get(a["name"], 0) + 1
+    used = set()
+    for a in agents:
+        if namec[a["name"]] > 1:
+            tag = _task_tag(a.get("cmdline", ""))
+            if tag and tag.lower() not in a["name"].lower():
+                key = (a["name"], tag.lower())
+                if key not in used:
+                    used.add(key)
+                    a["name"] = a["name"] + " · " + tag
+                    continue
+            a["name"] = a["name"] + " · pid " + str(a["pid"])
     if watchlist:
         wl = [w.lower() for w in watchlist]
         agents = [a for a in agents
@@ -516,7 +579,7 @@ BOARD_HTML = """<!doctype html>
   <div class="flagbar" id="flags"></div>
   <div class="split2" id="split2">
   <aside id="side">
-  <p class="agents-label" id="agents-label" title="ByteClear records ALL agent processes on this machine — capture is global, not per-card. The green dot marks the most recently started agent; click any card to focus the timeline on it." style="display:flex;align-items:center;gap:10px">Active agents
+  <p class="agents-label" id="agents-label" title="ByteClear records ALL agent processes on this machine — capture is global, not per-card. Sorted by most recent activity (green dot = working right now). Tasks with the same name get a distinguishing tag. Click any card to focus the timeline on it." style="display:flex;align-items:center;gap:10px">Active agents
     <span id="agents-count" style="font-weight:400"></span>
     <button class="btn" id="side-toggle" title="Collapse the agent sidebar to give the timeline full width">&#9664; Collapse</button></p>
   <div class="toolbar">
@@ -940,12 +1003,13 @@ async function tick() {
       const nm = a.name || a.exe.replace(/\\.exe$/i, '');
       const certTip = 'Certified by ByteClear: behavior declarations + signed receipts continuously reconciled with independent observation (byteclear.dev/certified)';
       const offTip = 'No ByteClear certification on file: declared permissions are not reconciled against observed behavior. Agents can self-certify free during beta (byteclear.dev/certified).';
-      card.innerHTML = '<div class="nm">' + (i === 0 ? '<span class="livedot" title="Most recently started agent"></span>' : '') + esc(nm) +
+      card.innerHTML = '<div class="nm">' + (i === 0 ? '<span class="livedot" title="Most recently active agent"></span>' : '') + esc(nm) +
         (isCertified(a) ? ' <span class="certmark" title="' + certTip + '">&#10003; CERTIFIED</span>'
                         : ' <span class="certmark off" title="' + offTip + '">&#9675; UNCERTIFIED</span>') +
         (a.cat ? ' <span class="cat">' + esc(a.cat) + '</span>' : '') + '</div>' +
         '<div class="netrow">' + netBadges(a) + '</div>' +
-        '<div class="meta">pid ' + esc(a.pid) + ' · started ' + esc(a.started.slice(11)) + '</div>' +
+        '<div class="meta">pid ' + esc(a.pid) + ' · started ' + esc(a.started.slice(11)) +
+        (a.last && a.last !== a.started ? ' · act ' + esc(a.last.slice(11)) : '') + '</div>' +
         '<div class="cmd" title="' + esc(a.cmdline) + '">' + esc(a.cmdline) + '</div>';
       box.appendChild(card);
     });
