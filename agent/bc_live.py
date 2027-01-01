@@ -175,11 +175,27 @@ def max_window_min():
 
 
 def _task_tag(cmdline):
-    """Derive a short distinguishing label from a process command line (script name,
-    deepest non-exe path segment, or first non-flag token)."""
-    toks = [t.strip('"\'') for t in str(cmdline or '').split() if t.strip('"\'')]
+    """Derive a short human-distinguishable task identifier from a process command line.
+    Prefers unique task IDs / script names over raw pid; returns None when nothing
+    meaningful is present."""
+    import re
+    s = str(cmdline or '')
+    m = re.search(r'codebuddy-shell-payload-[0-9]+-([A-Za-z0-9_-]{4,12})', s)
+    if m:
+        return 'task ' + m.group(1)
+    m = re.search(r'wb-launch-([a-fA-F0-9]{6,})', s)
+    if m:
+        return 'launch ' + m.group(1)[:8]
+    m = re.search(r'--user-data-dir[= ]"?([^"\s]+)', s)
+    if m:
+        seg = [x for x in m.group(1).replace('/', '\\').split('\\') if x]
+        if seg and seg[-1].lower() not in ('codebuddy cn', 'codebuddy'):
+            return seg[-1][:22]
+    toks = [t.strip('"\'') for t in s.split() if t.strip('"\'')]
     common = {'bin', 'app', 'resources', 'system32', 'windows', 'programs',
-              'local', 'users', 'administrator', 'temp', 'node_modules'}
+              'local', 'users', 'administrator', 'temp', 'node_modules',
+              'appdata', 'codebuddy', 'codebudd', 'bash', 'git', 'usr',
+              'roaming', 'vendor', 'harness', 'extensions', 'launcher', 'cn'}
 
     def clean(s):
         s = s.strip('()[]{}\'",;:')
@@ -255,7 +271,7 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
                 reg = next((r for r in AGENT_REGISTRY if any(m in blob for m in r["markers"])), None)
             if reg is None:
                 continue
-            running[pid] = {"pid": pid, "exe": exe, "cmdline": cmdline[:140],
+            running[pid] = {"pid": pid, "exe": exe, "cmdline": cmdline[:600],
                             "started": ts[:19].replace("T", " "),
                             "name": reg["name"], "cat": reg["cat"]}
         elif typ == "process.stop":
@@ -278,7 +294,8 @@ def detect_agents(con, scan=4000, watchlist=None, custom=None):
                     used.add(key)
                     a["name"] = a["name"] + " · " + tag
                     continue
-            a["name"] = a["name"] + " · pid " + str(a["pid"])
+            # never show bare pid in the title: use the run time instead (pid stays in meta)
+            a["name"] = a["name"] + " · " + a["started"][11:19]
     if watchlist:
         wl = [w.lower() for w in watchlist]
         agents = [a for a in agents
