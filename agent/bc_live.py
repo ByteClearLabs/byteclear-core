@@ -1205,6 +1205,8 @@ BOARD_HTML = """<!doctype html>
   h1 { font-size:1.22rem; margin:0; letter-spacing:.3px; }
   h1 span { color:var(--accent); }
   .badge { font-size:.7rem; color:var(--accent); border:1px solid var(--accent);
+           border-radius:999px; padding:2px 8px; }
+  .badge.upd { color:#f0b429; border-color:#f0b429; cursor:default; }
            border-radius:999px; padding:2px 9px; letter-spacing:.08em; }
   #header-hint { display:none; }
   .hint { margin-left:auto; color:var(--dim); font-size:.85rem; }
@@ -1416,6 +1418,7 @@ BOARD_HTML = """<!doctype html>
   <header>
     <h1>Byte<span>Clear</span> · Live Activity</h1>
     <span class="badge" id="ver-badge" title="Client version">v__BCV__</span>
+    <span class="badge upd" id="upd-badge" style="display:none" title="A newer build was downloaded and verified; it applies on next launch">&#11014; UPDATE READY</span>
     <span class="badge" title="Runs on 127.0.0.1 — raw evidence never leaves this machine">PRIVATE BY DESIGN</span>
     <span id="capture-state" title="LIVE: new events are being written to the local ledger. STALE: no new events for over 2 minutes while the board is open - the capture loop may have stopped; restart the client.">&#9679; CAPTURE</span>
     <button id="btn-theme" class="btn" title="Switch light / dark">&#9788; Light</button>
@@ -2125,6 +2128,13 @@ renderSensors();
     renderWatch();
     customs = d.custom || []; renderCustoms();
     if (d.exposed) document.querySelector('.badge').textContent = 'LAN SENSOR · 0.0.0.0';
+    const ub = document.getElementById('upd-badge');
+    if (ub && d.update_pending && d.update_pending.version) {
+      ub.style.display = '';
+      ub.textContent = '\u2b06 UPDATE v' + d.update_pending.version + ' READY \u00b7 restart to apply';
+    }
+    const vb = document.getElementById('ver-badge');
+    if (vb && d.client_version) vb.textContent = 'v' + d.client_version;
   } catch (e) {}
   try {
     const l = await (await fetch('/api/license', {cache:'no-store'})).json();
@@ -2677,9 +2687,18 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/meta":
             reg = [{"name": r["name"], "cat": r["cat"], "markers": list(r["markers"])}
                    for r in AGENT_REGISTRY]
+            pending = None
+            try:
+                ppath = os.path.join(bc_agent.DATA_DIR, "update-pending.json")
+                with open(ppath, encoding="utf-8") as f:
+                    pending = json.load(f)
+            except Exception:
+                pass
             return self._send(200, json.dumps({"registry": reg, "watchlist": load_watchlist(),
                                                "custom": load_custom_agents(),
-                                               "exposed": bool(getattr(self.server, "exposed", False))},
+                                               "exposed": bool(getattr(self.server, "exposed", False)),
+                                               "client_version": CLIENT_VERSION,
+                                               "update_pending": pending},
                                               ensure_ascii=False),
                               "application/json; charset=utf-8")
         if u.path == "/api/history":

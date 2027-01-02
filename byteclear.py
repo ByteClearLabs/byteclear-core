@@ -285,55 +285,65 @@ def check_update(current):
 
 
 def auto_update(current):
-    """Startup self-update: download the release zip, verify its SHA-256, swap the
-    running exe (rename-then-replace), relaunch detached and exit. Best-effort and
-    silent: any failure just continues with the current binary."""
+    """Startup self-update — never blocks the GUI. A quick version check (≤ ~13 s
+    worst case, silent when offline) decides whether a newer build exists; the
+    21 MB download then runs in a daemon thread while the live board opens.
+    When the zip is verified the running exe is swapped in place (rename-then-
+    copy, allowed while running on Windows); it applies on the NEXT launch and
+    the board shows an 'update ready' badge via /api/meta. Best-effort: any
+    failure just keeps the current binary."""
     if not FROZEN:
         return
     info = check_update(current)
     if not info:
         return
-    import zipfile
-    cur = sys.executable
-    old = cur + ".old"
-    tmpd = os.path.join(DATA_DIR, "update")
-    try:
-        os.makedirs(tmpd, exist_ok=True)
-        zpath = os.path.join(tmpd, "byteclear-%s.zip" % info["version"])
-        with open(zpath, "wb") as f:
-            f.write(_fetch(info["url"], 120, current))
-        want = str(info.get("sha256") or "").lower()
-        if want:
-            h = hashlib.sha256()
-            with open(zpath, "rb") as f:
-                for chunk in iter(lambda: f.read(1024 * 256), b""):
-                    h.update(chunk)
-            if h.hexdigest() != want:
-                os.remove(zpath)
-                return
-        with zipfile.ZipFile(zpath) as z:
-            name = next(n for n in z.namelist() if n.endswith("/byteclear.exe")
-                        or n == "byteclear.exe")
-            staged = os.path.join(tmpd, "byteclear.new.exe")
-            with open(staged, "wb") as f:
-                f.write(z.read(name))
-        if os.path.exists(old):
-            os.remove(old)
-        os.rename(cur, old)          # renaming a running exe is allowed on Windows
-        shutil.copyfile(staged, cur)  # new binary takes the original path (cross-device safe)
-        os.remove(staged)
-        subprocess.Popen([cur], cwd=os.path.dirname(cur), close_fds=True,
-                         creationflags=0x00000008)  # DETACHED_PROCESS
-        os._exit(0)
-    except Exception:
-        if os.environ.get("BC_UPDATE_DEBUG"):
-            import traceback
-            traceback.print_exc()
-        try:  # half-done swap: restore the original name
-            if not os.path.exists(cur) and os.path.exists(old):
-                os.rename(old, cur)
+
+    def work():
+        import zipfile
+        cur = sys.executable
+        old = cur + ".old"
+        tmpd = os.path.join(DATA_DIR, "update")
+        try:
+            os.makedirs(tmpd, exist_ok=True)
+            zpath = os.path.join(tmpd, "byteclear-%s.zip" % info["version"])
+            with open(zpath, "wb") as f:
+                f.write(_fetch(info["url"], 120, current))
+            want = str(info.get("sha256") or "").lower()
+            if want:
+                h = hashlib.sha256()
+                with open(zpath, "rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 256), b""):
+                        h.update(chunk)
+                if h.hexdigest() != want:
+                    os.remove(zpath)
+                    return
+            with zipfile.ZipFile(zpath) as z:
+                name = next(n for n in z.namelist() if n.endswith("/byteclear.exe")
+                            or n == "byteclear.exe")
+                staged = os.path.join(tmpd, "byteclear.new.exe")
+                with open(staged, "wb") as f:
+                    f.write(z.read(name))
+            # Swap in place while this process keeps running (no forced restart).
+            if os.path.exists(old):
+                os.remove(old)
+            os.rename(cur, old)           # renaming a running exe is allowed on Windows
+            shutil.copyfile(staged, cur)  # new binary takes the original path
+            os.remove(staged)
+            with open(os.path.join(DATA_DIR, "update-pending.json"), "w",
+                      encoding="utf-8") as f:
+                json.dump({"version": info["version"],
+                           "at": datetime.now(timezone.utc).isoformat()}, f)
         except Exception:
-            pass
+            if os.environ.get("BC_UPDATE_DEBUG"):
+                import traceback
+                traceback.print_exc()
+            try:  # half-done swap: restore the original name
+                if not os.path.exists(cur) and os.path.exists(old):
+                    os.rename(old, cur)
+            except Exception:
+                pass
+
+    threading.Thread(target=work, daemon=True).start()
 
 
 INSTALL_LNK_PS = (
