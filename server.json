@@ -3,7 +3,7 @@
   "name": "io.github.ByteClearLabs/byteclear",
   "title": "ByteClear — agent action ledger",
   "description": "Local-first agent action ledger: semantic activity layer, PRIVATE BY DESIGN, loopback guard.",
-  "version": "0.2.9",
+  "version": "0.2.10",
   "remotes": [
     {
       "type": "streamable-http",

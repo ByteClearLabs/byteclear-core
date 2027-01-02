@@ -17,7 +17,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-VERSION = "0.2.9"
+VERSION = "0.2.10"
 UPDATE_ENDPOINT = "https://byteclear.dev/api/v1/version"
 
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -167,11 +167,13 @@ def serve(port=bc_live.DEFAULT_PORT, expose=False, token=""):
     _capture_loop("serve")
 
 
-def sensor(port=bc_live.DEFAULT_PORT, token=""):
+def sensor(port=bc_live.DEFAULT_PORT, token="", pair_code="", name=""):
     """LAN sensor daemon: capture this machine's activity and expose a read-only,
     token-gated API to the LAN so another machine's ByteClear board can watch it.
-    The raw ledger stays here; the watcher only pulls event lines."""
-    bc_live.start(port, expose=True, token=token)
+    The raw ledger stays here; the watcher only pulls event lines. The token is
+    granted through pair-code authorization (HMAC over a server-issued nonce);
+    the sensor also answers LAN discovery probes with name/port only."""
+    bc_live.start(port, expose=True, token=token, pair_code=pair_code, name=name)
     close_splash(SPLASH_GUI_DWELL)
     threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
     threading.Thread(target=bc_inner_observer.background_loop, daemon=True).start()
@@ -622,6 +624,9 @@ def main():
     sn = sub.add_parser("sensor",
                         help="LAN sensor daemon: token-gated read-only API for another machine's board")
     sn.add_argument("--token", required=True, help="Shared secret for LAN viewers (min 8 chars)")
+    sn.add_argument("--pair-code", default="",
+                    help="Pair code viewers must prove to receive the token (default: auto-generate and print)")
+    sn.add_argument("--name", default="", help="Name shown to LAN viewers (default: hostname)")
     sn.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
     l = sub.add_parser("live"); l.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
     c = sub.add_parser("capture"); c.add_argument("--seconds", type=int, default=15)
@@ -667,9 +672,12 @@ def main():
         if len(args.token) < 8:
             print("Sensor token must be at least 8 characters.")
             return
+        pair_code = args.pair_code or bc_live.new_pair_code()
+        print(f"[sensor] Pair code: {pair_code} — enter this on the watching "
+              f"machine's dashboard to connect. Raw evidence stays on this machine.")
         print(f"[sensor] LAN sensor running on 0.0.0.0:{args.port} — add it from another "
               f"machine's board with this URL and token. Raw evidence stays on this machine.")
-        sensor(args.port, token=args.token)
+        sensor(args.port, token=args.token, pair_code=pair_code, name=args.name)
         return
     if not args.cmd:
         # Bare launch (double-click): self-update, then GUI first, no text console.

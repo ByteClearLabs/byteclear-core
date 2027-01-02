@@ -16,12 +16,19 @@ beta (email hello@byteclear.dev for a license key). All local-only.
 """
 import argparse
 import csv
+import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import secrets
+import socket
+import subprocess
+import sys
 import threading
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -29,6 +36,207 @@ from urllib.parse import parse_qs, urlparse
 import bc_agent
 
 DEFAULT_PORT = 8765
+
+# ---- LAN auto-discovery + pair-code authorization (v0.2.10) ----
+# The sensor answers UDP broadcast probes on DISCOVERY_PORT with its name, TCP
+# port and fingerprint only — never a secret. Access requires the sensor token,
+# which a viewer obtains by pairing: the sender shows a short pair code on its
+# screen; the viewer answers a server-issued nonce with HMAC(pair_code, nonce).
+# The pair code itself never crosses the network. Pair attempts are rate-limited
+# and the endpoint locks after repeated failures.
+DISCOVERY_PORT = 8766
+DISCOVERY_MAGIC = "BC-DISCOVER-v1"
+PAIR_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+_SHARE_PORT = 8790
+
+
+def sensor_id_for(token):
+    """Stable non-secret fingerprint so viewers can dedupe/identify sensors."""
+    return hashlib.sha256(("bc-sensor:" + token).encode()).hexdigest()[:8]
+
+
+def new_pair_code():
+    body = "".join(secrets.choice(PAIR_ALPHABET) for _ in range(8))
+    return "BC-" + body[:4] + "-" + body[4:]
+
+
+_PAIR = {"nonces": {}, "fails": 0, "locked_until": 0.0, "lock": threading.Lock()}
+
+
+def pair_challenge():
+    with _PAIR["lock"]:
+        now = time.time()
+        for k in [k for k, exp in _PAIR["nonces"].items() if exp < now]:
+            _PAIR["nonces"].pop(k, None)
+        if len(_PAIR["nonces"]) > 20:
+            _PAIR["nonces"].clear()
+        nonce = secrets.token_hex(16)
+        _PAIR["nonces"][nonce] = now + 60
+        return nonce
+
+
+def pair_verify(pair_code, nonce, proof):
+    """Return (ok, error). One-time nonce; constant-time proof compare; lockout."""
+    with _PAIR["lock"]:
+        now = time.time()
+        if now < _PAIR["locked_until"]:
+            return False, "locked"
+        exp = _PAIR["nonces"].pop(nonce, None) if nonce else None
+        expected = hmac.new(pair_code.encode(), (nonce or "").encode(),
+                            hashlib.sha256).hexdigest()
+        if exp and exp > now and hmac.compare_digest(proof or "", expected):
+            _PAIR["fails"] = 0
+            return True, ""
+        _PAIR["fails"] += 1
+        if _PAIR["fails"] >= 8:
+            _PAIR["locked_until"] = now + 900
+            _PAIR["fails"] = 0
+            return False, "locked"
+        return False, "bad pair code"
+
+
+def _discovery_responder(srv, stop_evt):
+    """Answer LAN broadcast probes while sensor mode is on (no secrets in reply)."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("", DISCOVERY_PORT))
+        s.settimeout(1.0)
+    except OSError:
+        return
+    name = getattr(srv, "share_name", "") or socket.gethostname()
+    while not stop_evt.is_set():
+        try:
+            data, addr = s.recvfrom(2048)
+            if data.decode("utf-8", "ignore").strip() != DISCOVERY_MAGIC:
+                continue
+            reply = json.dumps({
+                "proto": "bc-sensor-v1", "name": name,
+                "port": getattr(srv, "server_port", DEFAULT_PORT),
+                "id": sensor_id_for(srv.lan_token),
+                "nonce": pair_challenge(),
+            })
+            s.sendto(reply.encode(), addr)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+    s.close()
+
+
+_SCAN_CACHE = {"at": 0.0, "rows": []}
+
+
+def lan_scan(fresh=False):
+    """Probe the LAN (and this host) for ByteClear sensors; short-TTL cache."""
+    global _SCAN_CACHE
+    now = time.time()
+    if not fresh and now - _SCAN_CACHE["at"] < 10:
+        return _SCAN_CACHE["rows"]
+    msg = DISCOVERY_MAGIC.encode()
+    found = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    s.settimeout(0.15)
+    targets = ["<broadcast>", "255.255.255.255"]
+    try:
+        targets.append(socket.gethostbyname(socket.gethostname()))
+    except OSError:
+        pass
+    for t in targets:
+        try:
+            s.sendto(msg, (t, DISCOVERY_PORT))
+        except OSError:
+            pass
+    end = now + 1.0
+    while time.time() < end:
+        try:
+            data, addr = s.recvfrom(2048)
+            d = json.loads(data.decode("utf-8", "ignore"))
+            if d.get("proto") == "bc-sensor-v1" and d.get("port"):
+                d["_ip"] = addr[0]
+                found[d.get("id") or addr[0]] = d
+        except socket.timeout:
+            continue
+        except Exception:
+            continue
+    s.close()
+    rows = sorted(found.values(), key=lambda r: (r.get("name") or "").lower())
+    _SCAN_CACHE["at"] = time.time()
+    _SCAN_CACHE["rows"] = rows
+    return rows
+
+
+# One shared sensor per dashboard, spawned from the board ("Share on LAN").
+_SHARE = {"proc": None, "port": 0, "pair_code": "", "token": "", "name": "",
+          "sid": ""}
+
+
+def share_status():
+    p = _SHARE["proc"]
+    running = bool(p and p.poll() is None)
+    if not running:
+        _SHARE["proc"] = None
+    return {"running": running, "port": _SHARE["port"],
+            "pair_code": _SHARE["pair_code"] if running else "",
+            "name": _SHARE["name"], "id": _SHARE["sid"]}
+
+
+def share_start(name=""):
+    if share_status()["running"]:
+        return dict(share_status(), ok=True, already=True)
+    nm = (name or socket.gethostname()).strip()[:40]
+    token = secrets.token_hex(16)
+    code = new_pair_code()
+    sid = sensor_id_for(token)
+    if getattr(sys, "frozen", False):
+        cmd = [sys.executable, "sensor", "--token", token, "--port", str(_SHARE_PORT),
+               "--pair-code", code, "--name", nm]
+    else:
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              "byteclear.py")
+        cmd = [sys.executable, script, "sensor", "--token", token,
+               "--port", str(_SHARE_PORT), "--pair-code", code, "--name", nm]
+    try:
+        proc = subprocess.Popen(cmd, creationflags=0x08000000,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        return {"ok": False, "error": str(e)}
+    _SHARE.update({"proc": proc, "port": _SHARE_PORT, "pair_code": code,
+                   "token": token, "name": nm, "sid": sid})
+    # The sensor walks to the next port if ours is taken; find the real one
+    # by matching the challenge fingerprint.
+    deadline = time.time() + 6
+    actual = 0
+    while time.time() < deadline:
+        for p in range(_SHARE_PORT, _SHARE_PORT + 10):
+            try:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{p}/api/lan/challenge", timeout=0.6) as r:
+                    d = json.loads(r.read().decode())
+                    if d.get("id") == sid:
+                        actual = p
+                        break
+            except Exception:
+                continue
+        if actual:
+            break
+        time.sleep(0.4)
+    _SHARE["port"] = actual or _SHARE_PORT
+    return dict(share_status(), ok=True)
+
+
+def share_stop():
+    p = _SHARE["proc"]
+    if p and p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except Exception:
+            p.kill()
+    _SHARE.update({"proc": None, "port": 0, "pair_code": "", "token": "",
+                   "name": "", "sid": ""})
+    return {"ok": True}
 
 # Platform agent registry: agents registered on the platform with functional
 # categories. Detection matches the FIRST entry whose marker appears in exe+cmdline,
@@ -1169,9 +1377,13 @@ BOARD_HTML = """<!doctype html>
   }
   .row .seq { color:var(--dim); font-family:ui-monospace,Consolas,monospace; font-size:.8rem; white-space:nowrap; }
   .empty { color:var(--dim); text-align:center; padding:48px 20px; }
-  #overlay { position:fixed; inset:0; display:none; align-items:center; justify-content:center;
+  #overlay, #sharebox { position:fixed; inset:0; display:none; align-items:center; justify-content:center;
              background:rgba(4,8,14,.62); z-index:50; }
-  #overlay.open { display:flex; }
+  #overlay.open, #sharebox.open { display:flex; }
+  .paircode { font:700 1.6rem/1 ui-monospace,Consolas,monospace; letter-spacing:.12em;
+              color:var(--accent); background:var(--bg); border:1px dashed var(--accent);
+              border-radius:10px; padding:12px 18px; display:inline-block; margin:8px 0 4px;
+              user-select:all; }
   .modal { background:var(--card); border:1px solid var(--line); border-radius:12px;
            max-width:660px; width:92%; max-height:86vh; overflow:auto; padding:22px 26px; }
   .modal h3 { margin:0 0 6px; }
@@ -1236,6 +1448,7 @@ BOARD_HTML = """<!doctype html>
     </div>
     <div class="chips" id="watch"></div>
     <button class="btn" id="btn-sensor" title="Add a monitoring source: this machine, a LAN machine, or a cloud LLM">+ Add source</button>
+    <button class="btn" id="btn-share" title="Let another ByteClear dashboard on this LAN watch this machine (read-only; viewers need the pair code shown here)">&#8646; Share on LAN</button>
     <button class="btn" id="btn-custom" title="Watch any third-party agent: declare a process-name keyword and it gets its own card. No SDK or vendor cooperation needed.">+ Custom agent</button>
     <div class="chips" id="sensors"></div>
     <div class="chips" id="customs"></div>
@@ -1281,10 +1494,12 @@ BOARD_HTML = """<!doctype html>
 
     <div class="opt">
       <b>2 · Another machine in your LAN (hosting an LLM service)</b>
-      <p>For Ollama / vLLM or any agent stack on a second box: run ByteClear in sensor mode
-      on that machine, then connect here. Read-only and token-gated; that machine's raw
-      ledger stays on that machine.</p>
-      <pre>byteclear.exe sensor --token choose-a-long-secret</pre>
+      <p>On that machine open ByteClear and click <b>“&#8646; Share on LAN”</b> — then pick it
+      from the list below and enter the pair code it shows. Read-only and pair-code gated;
+      that machine's raw ledger stays on that machine.</p>
+      <div id="lan-found" style="margin:6px 0"><span style="color:var(--dim);font-size:.85rem">Searching your LAN…</span></div>
+      <button class="btn" id="lan-refresh" style="font-size:.8rem;padding:4px 10px">&#8635; Search again</button>
+      <p class="cap">Don't see it? (AP isolation, different subnet, firewall.) Connect manually:</p>
       <input id="lan-name" placeholder="Name (e.g. gpu-box)">
       <input id="lan-url" placeholder="http://192.168.1.23:8765">
       <input id="lan-token" placeholder="Sensor token">
@@ -1304,6 +1519,24 @@ BOARD_HTML = """<!doctype html>
       it needs the vendor to emit signed receipts via our open protocol.
       <a href="https://byteclear.dev/coverage" target="_blank">Coverage details</a></p>
     </div>
+  </div>
+</div>
+<div id="sharebox">
+  <div class="modal">
+    <span class="close" id="share-close" title="Close">&times;</span>
+    <h3>Share this machine on your LAN</h3>
+    <p class="sub">Another ByteClear dashboard on this network can watch this machine's
+    activity — read-only, and only after entering this pair code.</p>
+    <div class="paircode" id="share-code">…</div>
+    <p class="cap">Watchers: open ByteClear on the other machine → “+ Add source” → pick this
+    machine from the discovered list → enter the pair code. The code proves who may connect
+    and is verified without ever being sent over the network. Stopping sharing disconnects
+    every watcher immediately.</p>
+    <p style="margin:10px 0 0">
+      <button class="btn" id="share-stop">Stop sharing</button>
+      <button class="btn" id="share-regen" title="Generate a new pair code (old code stops working)">New pair code</button>
+    </p>
+    <p class="cap" id="share-state"></p>
   </div>
 </div>
 <script>
@@ -1760,7 +1993,10 @@ function switchSensor(s) {
     ? 'Read-only view pulled from the sensor — its raw ledger stays on that machine' : '';
   renderSensors();
 }
-function openAdd() { document.getElementById('overlay').classList.add('open'); }
+function openAdd() {
+  document.getElementById('overlay').classList.add('open');
+  scanLan();
+}
 function closeAdd() { document.getElementById('overlay').classList.remove('open'); }
 document.getElementById('add-close').onclick = closeAdd;
 document.getElementById('opt-local').onclick = () => { closeAdd(); switchSensor(null); };
@@ -1784,6 +2020,95 @@ document.getElementById('lan-go').onclick = () => {
   document.getElementById('lan-token').value = '';
   closeAdd();
   switchSensor(sensors[sensors.length - 1]);
+};
+
+/* ---------- LAN auto-discovery + pair-code authorization ---------- */
+async function pairProof(code, nonce) {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey('raw', enc.encode(code),
+    {name:'HMAC', hash:'SHA-256'}, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(nonce));
+  return [...new Uint8Array(sig)].map(b => b.toString(16).padStart(2,'0')).join('');
+}
+async function scanLan(fresh) {
+  const box = document.getElementById('lan-found');
+  box.innerHTML = '<span style="color:var(--dim);font-size:.85rem">Searching your LAN…</span>';
+  let rows = [];
+  try { rows = (await (await fetch('/api/lan/scan' + (fresh ? '?fresh=1' : ''), {cache:'no-store'})).json()).sensors || []; }
+  catch (e) {}
+  if (!rows.length) {
+    box.innerHTML = '<span style="color:var(--dim);font-size:.85rem">No ByteClear sensors found. '+
+      'On the other machine click “&#8646; Share on LAN”, or connect manually below.</span>';
+    return;
+  }
+  box.innerHTML = rows.map((r, i) =>
+    '<div style="display:flex;align-items:center;gap:8px;margin:6px 0;flex-wrap:wrap">' +
+    '<b style="min-width:120px">' + esc(r.name) + '</b>' +
+    '<span class="mono" style="color:var(--dim);font-size:.82rem">' + esc(r._ip) + ':' + esc(r.port) + '</span>' +
+    '<input id="pc' + i + '" placeholder="Pair code" style="width:150px;margin:0">' +
+    '<button class="btn" style="font-size:.8rem;padding:4px 10px" id="pb' + i + '">Pair</button>' +
+    '<span id="pm' + i + '" style="color:var(--dim);font-size:.8rem"></span></div>').join('');
+  rows.forEach((r, i) => {
+    document.getElementById('pb' + i).onclick = async () => {
+      const msg = document.getElementById('pm' + i);
+      const code = document.getElementById('pc' + i).value.trim();
+      if (!code) { msg.textContent = 'Enter the pair code.'; return; }
+      msg.textContent = 'Pairing…';
+      try {
+        if (sensors.length >= 1 && !licensed) throw new Error(
+          'Multiple LAN machines are an organization feature — free during beta: email hello@byteclear.dev');
+        if (!crypto.subtle) throw new Error('WebCrypto unavailable — use manual token entry below');
+        const ch = await (await fetch('http://' + r._ip + ':' + r.port + '/api/lan/challenge',
+                                      {cache:'no-store'})).json();
+        const proof = await pairProof(code, ch.nonce);
+        const pr = await fetch('http://' + r._ip + ':' + r.port + '/api/lan/pair',
+          {method:'POST', headers:{'content-type':'application/json'},
+           body: JSON.stringify({nonce: ch.nonce, proof: proof})});
+        if (!pr.ok) throw new Error('http ' + pr.status + ' — wrong pair code?');
+        const d = await pr.json();
+        if (sensors.some(s => s.url === 'http://' + r._ip + ':' + r.port)) throw new Error('already added');
+        sensors.push({name: String(d.name || r.name).slice(0, 40),
+                      url: 'http://' + r._ip + ':' + r.port,
+                      token: String(d.token || '').slice(0, 80)});
+        saveSensors(); closeAdd(); switchSensor(sensors[sensors.length - 1]);
+      } catch (e) { msg.textContent = esc(String(e.message || e)); }
+    };
+  });
+}
+document.getElementById('lan-refresh').onclick = () => scanLan(true);
+
+/* ---------- Share on LAN (sender side): one click, pair code shown ---------- */
+async function openShare() {
+  document.getElementById('sharebox').classList.add('open');
+  await shareRefresh();
+}
+async function shareRefresh() {
+  const st = document.getElementById('share-state');
+  let d = {};
+  try { d = await (await fetch('/api/lan/share/status', {cache:'no-store'})).json(); }
+  catch (e) { st.textContent = 'status unavailable'; return; }
+  if (!d.running) {
+    try { d = await (await fetch('/api/lan/share/start', {method:'POST',
+      headers:{'content-type':'application/json'}, body:'{}'})).json(); } catch (e) {}
+  }
+  if (d.running) {
+    document.getElementById('share-code').textContent = d.pair_code || '—';
+    st.textContent = 'Sensor live on 0.0.0.0:' + d.port + ' · watchers see this machine read-only after pairing.';
+  } else {
+    document.getElementById('share-code').textContent = '—';
+    st.textContent = d.error ? ('Could not start sensor: ' + d.error) : 'Not sharing.';
+  }
+}
+document.getElementById('btn-share').onclick = openShare;
+document.getElementById('share-close').onclick = () =>
+  document.getElementById('sharebox').classList.remove('open');
+document.getElementById('share-stop').onclick = async () => {
+  await fetch('/api/lan/share/stop', {method:'POST', body:'{}'});
+  document.getElementById('sharebox').classList.remove('open');
+};
+document.getElementById('share-regen').onclick = async () => {
+  await fetch('/api/lan/share/stop', {method:'POST', body:'{}'});
+  await shareRefresh();
 };
 renderSensors();
 
@@ -2215,11 +2540,26 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        # LAN sensor: the watcher board (127.0.0.1) reads token-gated data
+        # cross-origin; token is a header, never cookies, so ACAO * is safe.
+        if getattr(self.server, "exposed", False):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
         if filename:
             self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(data)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        if getattr(self.server, "exposed", False):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def _loopback(self):
         return self.client_address[0] in ("127.0.0.1", "::1")
@@ -2274,6 +2614,8 @@ class Handler(BaseHTTPRequestHandler):
     def _gate(self, u):
         """Returns None when the request may proceed, else an error Response tuple.
         Remote (LAN sensor) callers: token required, read-only whitelist only."""
+        if u.path == "/api/lan/challenge" or u.path == "/api/lan/pair":
+            return None  # pre-auth by design: challenge issues a nonce, pair proves it
         if self._loopback():
             if not self._host_ok():
                 return (403, '{"error":"bad Host header"}', "application/json")
@@ -2307,6 +2649,22 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return self._send(400, '{"error":"bad params"}', "application/json")
             return self._send(200, json.dumps(snapshot(since, limit), ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if u.path == "/api/lan/challenge":
+            return self._send(200, json.dumps({
+                "nonce": pair_challenge(), "id": sensor_id_for(self.server.lan_token or "")},
+                ensure_ascii=False), "application/json; charset=utf-8")
+        if u.path == "/api/lan/scan":
+            if not self._loopback():
+                return self._send(403, '{"error":"loopback only"}', "application/json")
+            fresh = parse_qs(u.query).get("fresh", ["0"])[0] == "1"
+            return self._send(200, json.dumps({"sensors": lan_scan(fresh)},
+                                              ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if u.path == "/api/lan/share/status":
+            if not self._loopback():
+                return self._send(403, '{"error":"loopback only"}', "application/json")
+            return self._send(200, json.dumps(share_status(), ensure_ascii=False),
                               "application/json; charset=utf-8")
         if u.path == "/api/meta":
             reg = [{"name": r["name"], "cat": r["cat"], "markers": list(r["markers"])}
@@ -2402,8 +2760,39 @@ class Handler(BaseHTTPRequestHandler):
         gate = self._gate(u)
         if gate:
             return self._send(gate[0], gate[1], gate[2])
+        if u.path == "/api/lan/pair":
+            # Pre-auth pairing: prove knowledge of the pair code via HMAC over a
+            # one-time nonce; the code itself never crosses the network.
+            pair_code = getattr(self.server, "pair_code", "")
+            if not pair_code:
+                return self._send(403, '{"error":"pairing disabled"}',
+                                  "application/json")
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except Exception:
+                return self._send(400, '{"error":"bad body"}', "application/json")
+            ok, err = pair_verify(pair_code, str(body.get("nonce") or ""),
+                                  str(body.get("proof") or ""))
+            if not ok:
+                return self._send(403, json.dumps({"error": err}, ensure_ascii=False),
+                                  "application/json")
+            return self._send(200, json.dumps({
+                "token": self.server.lan_token,
+                "name": getattr(self.server, "share_name", "") or socket.gethostname(),
+            }, ensure_ascii=False), "application/json; charset=utf-8")
         if not self._loopback():
             return self._send(403, '{"error":"sensor API is read-only"}', "application/json")
+        if u.path == "/api/lan/share/start":
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            except Exception:
+                body = {}
+            return self._send(200, json.dumps(share_start(str(body.get("name") or "")),
+                                              ensure_ascii=False),
+                              "application/json; charset=utf-8")
+        if u.path == "/api/lan/share/stop":
+            return self._send(200, json.dumps(share_stop(), ensure_ascii=False),
+                              "application/json; charset=utf-8")
         if u.path == "/mcp":
             try:
                 body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
@@ -2476,13 +2865,15 @@ class LocalServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
 
-def start(port=DEFAULT_PORT, expose=False, token=""):
+def start(port=DEFAULT_PORT, expose=False, token="", pair_code="", name=""):
     """Bind the loopback board, walking to the next ports if one is occupied
     (other local dev servers may already use the default port).
 
     expose=True binds 0.0.0.0 for LAN sensor access: non-loopback callers must
     present the sensor token and get read-only /api/* views only; the raw ledger
-    stays on this machine."""
+    stays on this machine. token access is granted via pair-code authorization:
+    the sensor announces itself on UDP DISCOVERY_PORT (no secrets) and a viewer
+    proves knowledge of pair_code through HMAC over a server-issued nonce."""
     srv = None
     actual = port
     bind = "0.0.0.0" if expose else "127.0.0.1"
@@ -2497,10 +2888,15 @@ def start(port=DEFAULT_PORT, expose=False, token=""):
         raise OSError(f"no free port in {port}..{port + 19}")
     srv.lan_token = token if expose else ""
     srv.exposed = bool(expose)
+    srv.pair_code = pair_code if expose else ""
+    srv.share_name = name if expose else ""
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     if expose:
         print(f"[sensor] LAN exposure ON at {bind}:{actual} — read-only API, token required; "
               f"raw evidence stays on this machine", flush=True)
+        srv._disco_stop = threading.Event()
+        threading.Thread(target=_discovery_responder, args=(srv, srv._disco_stop),
+                         daemon=True).start()
     else:
         print(f"[live] Local live activity board: http://127.0.0.1:{actual} (loopback only; raw evidence never leaves this machine)", flush=True)
     return srv
