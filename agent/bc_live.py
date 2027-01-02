@@ -39,9 +39,9 @@ DEFAULT_PORT = 8765
 
 # Board UI version marker. Single source of truth is byteclear.py VERSION,
 # which overwrites this after import (bc_live.CLIENT_VERSION = VERSION).
-CLIENT_VERSION = "0.2.13"
+CLIENT_VERSION = "0.2.14"
 
-# ---- LAN auto-discovery + pair-code authorization (v0.2.13) ----
+# ---- LAN auto-discovery + pair-code authorization (v0.2.14) ----
 # The sensor answers UDP broadcast probes on DISCOVERY_PORT with its name, TCP
 # port and fingerprint only — never a secret. Access requires the sensor token,
 # which a viewer obtains by pairing: the sender shows a short pair code on its
