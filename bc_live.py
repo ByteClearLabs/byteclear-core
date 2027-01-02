@@ -37,6 +37,10 @@ import bc_agent
 
 DEFAULT_PORT = 8765
 
+# Board UI version marker. Single source of truth is byteclear.py VERSION,
+# which overwrites this after import (bc_live.CLIENT_VERSION = VERSION).
+CLIENT_VERSION = "0.2.10"
+
 # ---- LAN auto-discovery + pair-code authorization (v0.2.10) ----
 # The sensor answers UDP broadcast probes on DISCOVERY_PORT with its name, TCP
 # port and fingerprint only — never a secret. Access requires the sensor token,
@@ -1411,6 +1415,7 @@ BOARD_HTML = """<!doctype html>
 <main>
   <header>
     <h1>Byte<span>Clear</span> · Live Activity</h1>
+    <span class="badge" id="ver-badge" title="Client version">v__BCV__</span>
     <span class="badge" title="Runs on 127.0.0.1 — raw evidence never leaves this machine">PRIVATE BY DESIGN</span>
     <span id="capture-state" title="LIVE: new events are being written to the local ledger. STALE: no new events for over 2 minutes while the board is open - the capture loop may have stopped; restart the client.">&#9679; CAPTURE</span>
     <button id="btn-theme" class="btn" title="Switch light / dark">&#9788; Light</button>
@@ -1476,7 +1481,7 @@ BOARD_HTML = """<!doctype html>
   <div class="feed" id="feed"><div class="empty">Waiting for local agent activity…</div></div>
   </section>
   </div>
-  <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="https://byteclear.dev" style="color:#4da3ff">byteclear.dev</a> · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
+  <footer>Deterministic rules · every line anchored to ledger #seq · recording stays on this machine · <a href="https://byteclear.dev" style="color:#4da3ff">byteclear.dev</a> · v__BCV__ · <a href="/api/events" style="color:#4da3ff">/api/events</a></footer>
 </main>
 <canvas id="stage" width="1280" height="720"></canvas>
 <div id="overlay">
@@ -2412,6 +2417,8 @@ setInterval(() => {
 # Real tools over the live ledger: recent events, dual-mode flags, watchlist,
 # license status, windowed CSV export. Loopback only; raw evidence stays local.
 
+BOARD_HTML = BOARD_HTML.replace("__BCV__", CLIENT_VERSION)
+
 MCP_SERVER_INFO = {
     "name": "byteclear-local-ledger",
     "title": "ByteClear — local agent action ledger",
@@ -2946,7 +2953,7 @@ def present(srv, port_hint=DEFAULT_PORT):
         return url, False
     geo = load_window_geo()
     win = webview.create_window(
-        "ByteClear · Live Activity", url,
+        "ByteClear · Live Activity v" + CLIENT_VERSION, url,
         x=geo.get("x"), y=geo.get("y"),
         width=geo.get("width", 1320), height=geo.get("height", 900),
         maximized=bool(geo.get("maximized")),

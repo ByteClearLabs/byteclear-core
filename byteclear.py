@@ -28,6 +28,9 @@ import bc_cdp
 import bc_inner_observer
 import bc_live
 
+# Single version source: the board title/badge/footer read CLIENT_VERSION.
+bc_live.CLIENT_VERSION = VERSION
+
 try:  # Reconciliation engine is closed-source and only present in internal builds; the public Ledger client runs standalone.
     import bc_reconcile
 except ImportError:
@@ -67,6 +70,7 @@ def status():
     if os.path.isdir(rdir):
         receipts = len([f for f in os.listdir(rdir) if f.startswith("receipt-")])
     print(json.dumps({
+        "version": VERSION,
         "install_id": ident["install_id"][:8],
         "client": ident["client"],
         "events": n,
