@@ -2429,11 +2429,13 @@ setInterval(() => {
 
 BOARD_HTML = BOARD_HTML.replace("__BCV__", CLIENT_VERSION)
 
-MCP_SERVER_INFO = {
-    "name": "byteclear-local-ledger",
-    "title": "ByteClear — local agent action ledger",
-    "version": "0.2.9",
-}
+def mcp_server_info():
+    return {"name": "byteclear-local-ledger",
+            "title": "ByteClear — local agent action ledger",
+            "version": CLIENT_VERSION}
+
+# Kept as an alias for external callers; always rebuilt from CLIENT_VERSION.
+MCP_SERVER_INFO = mcp_server_info()
 
 MCP_TOOLS = [
     {"name": "list_recent_events",
