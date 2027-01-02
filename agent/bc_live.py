@@ -176,6 +176,18 @@ _SHARE = {"proc": None, "port": 0, "pair_code": "", "token": "", "name": "",
           "sid": ""}
 
 
+def _lan_ip():
+    """Best-effort primary LAN IP (for the sharebox hint; no traffic is sent)."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except OSError:
+        return ""
+
+
 def share_status():
     p = _SHARE["proc"]
     running = bool(p and p.poll() is None)
@@ -183,7 +195,8 @@ def share_status():
         _SHARE["proc"] = None
     return {"running": running, "port": _SHARE["port"],
             "pair_code": _SHARE["pair_code"] if running else "",
-            "name": _SHARE["name"], "id": _SHARE["sid"]}
+            "name": _SHARE["name"], "id": _SHARE["sid"],
+            "lan_ip": _lan_ip(), "warn": _SHARE.get("warn", "")}
 
 
 def share_start(name=""):
@@ -228,6 +241,12 @@ def share_start(name=""):
             break
         time.sleep(0.4)
     _SHARE["port"] = actual or _SHARE_PORT
+    if actual == 0:
+        _SHARE["warn"] = ("sensor process exited immediately — check the install"
+                          if _SHARE["proc"].poll() is not None else
+                          "sensor is running but its port did not answer on loopback")
+    else:
+        _SHARE["warn"] = ""
     return dict(share_status(), ok=True)
 
 
@@ -1546,6 +1565,11 @@ BOARD_HTML = """<!doctype html>
       <button class="btn" id="share-regen" title="Generate a new pair code (old code stops working)">New pair code</button>
     </p>
     <p class="cap" id="share-state"></p>
+    <p class="cap" style="color:#c9884a">Not visible from the other machine? 1) Allow ByteClear through
+    Windows Defender Firewall when prompted (tick <b>Private networks</b>); a Public network blocks inbound
+    discovery by default. 2) Both machines must be on the same Wi-Fi/router — some routers isolate wireless
+    clients (AP isolation). 3) Make sure you clicked “&#8646; Share on LAN” on THIS machine — the board alone
+    is loopback-only and never announces itself.</p>
   </div>
 </div>
 <script>
@@ -2047,7 +2071,10 @@ async function scanLan(fresh) {
   catch (e) {}
   if (!rows.length) {
     box.innerHTML = '<span style="color:var(--dim);font-size:.85rem">No ByteClear sensors found. '+
-      'On the other machine click “&#8646; Share on LAN”, or connect manually below.</span>';
+      'Checklist: on the OTHER machine open ByteClear and click “&#8646; Share on LAN” (the board '+
+      'alone never announces itself); allow ByteClear through Windows Defender Firewall — Private '+
+      'networks (a Public network blocks discovery); both machines on the same router, no AP isolation. '+
+      'Or connect manually below.</span>';
     return;
   }
   box.innerHTML = rows.map((r, i) =>
@@ -2102,7 +2129,9 @@ async function shareRefresh() {
   }
   if (d.running) {
     document.getElementById('share-code').textContent = d.pair_code || '—';
-    st.textContent = 'Sensor live on 0.0.0.0:' + d.port + ' · watchers see this machine read-only after pairing.';
+    st.textContent = 'Sensor live on ' + (d.lan_ip || '0.0.0.0') + ':' + d.port +
+      ' · watchers see this machine read-only after pairing.';
+    if (d.warn) st.textContent += ' WARNING: ' + d.warn;
   } else {
     document.getElementById('share-code').textContent = '—';
     st.textContent = d.error ? ('Could not start sensor: ' + d.error) : 'Not sharing.';
@@ -2536,7 +2565,7 @@ def mcp_handle(body):
             proto = "2025-06-18"
         return 200, {"jsonrpc": "2.0", "id": id_, "result": {
             "protocolVersion": proto, "capabilities": {"tools": {}},
-            "serverInfo": MCP_SERVER_INFO}}
+            "serverInfo": mcp_server_info()}}
     if method.startswith("notifications/"):
         return 202, {}
     if method == "ping":
@@ -2657,7 +2686,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, BOARD_HTML, "text/html; charset=utf-8")
         if u.path == "/mcp":
             return self._send(200, json.dumps(
-                {"server": MCP_SERVER_INFO, "transport": "streamable-http",
+                {"server": mcp_server_info(), "transport": "streamable-http",
                  "endpoint": f"http://127.0.0.1:{getattr(self.server, 'server_port', DEFAULT_PORT)}/mcp",
                  "hint": "POST JSON-RPC 2.0: initialize, tools/list, tools/call. Loopback only."}),
                               "application/json; charset=utf-8")
