@@ -191,12 +191,13 @@ def share_start(name=""):
     sid = sensor_id_for(token)
     if getattr(sys, "frozen", False):
         cmd = [sys.executable, "sensor", "--token", token, "--port", str(_SHARE_PORT),
-               "--pair-code", code, "--name", nm]
+               "--pair-code", code, "--name", nm, "--no-capture"]
     else:
         script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                               "byteclear.py")
         cmd = [sys.executable, script, "sensor", "--token", token,
-               "--port", str(_SHARE_PORT), "--pair-code", code, "--name", nm]
+               "--port", str(_SHARE_PORT), "--pair-code", code, "--name", nm,
+               "--no-capture"]
     try:
         proc = subprocess.Popen(cmd, creationflags=0x08000000,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

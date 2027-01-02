@@ -167,14 +167,20 @@ def serve(port=bc_live.DEFAULT_PORT, expose=False, token=""):
     _capture_loop("serve")
 
 
-def sensor(port=bc_live.DEFAULT_PORT, token="", pair_code="", name=""):
+def sensor(port=bc_live.DEFAULT_PORT, token="", pair_code="", name="", capture=True):
     """LAN sensor daemon: capture this machine's activity and expose a read-only,
     token-gated API to the LAN so another machine's ByteClear board can watch it.
     The raw ledger stays here; the watcher only pulls event lines. The token is
     granted through pair-code authorization (HMAC over a server-issued nonce);
-    the sensor also answers LAN discovery probes with name/port only."""
+    the sensor also answers LAN discovery probes with name/port only.
+    capture=False serves the existing ledger only — used by Share on LAN on the
+    dashboard machine, which already runs the capture loop (cross-process appends
+    would race the hash chain)."""
     bc_live.start(port, expose=True, token=token, pair_code=pair_code, name=name)
     close_splash(SPLASH_GUI_DWELL)
+    if not capture:
+        while True:
+            time.sleep(3600)
     threading.Thread(target=bc_cdp.background_loop, daemon=True).start()
     threading.Thread(target=bc_inner_observer.background_loop, daemon=True).start()
     while True:
@@ -627,6 +633,8 @@ def main():
     sn.add_argument("--pair-code", default="",
                     help="Pair code viewers must prove to receive the token (default: auto-generate and print)")
     sn.add_argument("--name", default="", help="Name shown to LAN viewers (default: hostname)")
+    sn.add_argument("--no-capture", action="store_true",
+                    help="Serve the existing ledger only (used by Share on LAN on the dashboard machine)")
     sn.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
     l = sub.add_parser("live"); l.add_argument("--port", type=int, default=bc_live.DEFAULT_PORT)
     c = sub.add_parser("capture"); c.add_argument("--seconds", type=int, default=15)
@@ -677,7 +685,8 @@ def main():
               f"machine's dashboard to connect. Raw evidence stays on this machine.")
         print(f"[sensor] LAN sensor running on 0.0.0.0:{args.port} — add it from another "
               f"machine's board with this URL and token. Raw evidence stays on this machine.")
-        sensor(args.port, token=args.token, pair_code=pair_code, name=args.name)
+        sensor(args.port, token=args.token, pair_code=pair_code, name=args.name,
+               capture=not args.no_capture)
         return
     if not args.cmd:
         # Bare launch (double-click): self-update, then GUI first, no text console.
