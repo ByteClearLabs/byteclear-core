@@ -39,9 +39,9 @@ DEFAULT_PORT = 8765
 
 # Board UI version marker. Single source of truth is byteclear.py VERSION,
 # which overwrites this after import (bc_live.CLIENT_VERSION = VERSION).
-CLIENT_VERSION = "0.2.12"
+CLIENT_VERSION = "0.2.13"
 
-# ---- LAN auto-discovery + pair-code authorization (v0.2.12) ----
+# ---- LAN auto-discovery + pair-code authorization (v0.2.13) ----
 # The sensor answers UDP broadcast probes on DISCOVERY_PORT with its name, TCP
 # port and fingerprint only — never a secret. Access requires the sensor token,
 # which a viewer obtains by pairing: the sender shows a short pair code on its
@@ -2163,6 +2163,17 @@ renderSensors();
     if (ub && d.update_pending && d.update_pending.version) {
       ub.style.display = '';
       ub.textContent = '\u2b06 UPDATE v' + d.update_pending.version + ' READY \u00b7 restart to apply';
+    } else if (ub && d.update_state && d.update_state.result) {
+      const us = d.update_state;
+      if (us.result === 'downloading') {
+        ub.style.display = '';
+        ub.textContent = '\u2b06 downloading v' + (us.version || '') + '\u2026 keep the app open';
+      } else if (us.result === 'failed' || us.result === 'check failed') {
+        ub.style.display = '';
+        ub.style.borderColor = '#e5484d';
+        ub.textContent = '\u26a0 update failed (' + (us.error || us.result).slice(0, 120) +
+          ') \u00b7 get latest: byteclear.dev/download';
+      }
     }
     const vb = document.getElementById('ver-badge');
     if (vb && d.client_version) vb.textContent = 'v' + d.client_version;
@@ -2744,11 +2755,19 @@ class Handler(BaseHTTPRequestHandler):
                     pending = json.load(f)
             except Exception:
                 pass
+            ustate = None
+            try:
+                upath = os.path.join(bc_agent.DATA_DIR, "update-state.json")
+                with open(upath, encoding="utf-8") as f:
+                    ustate = json.load(f)
+            except Exception:
+                pass
             return self._send(200, json.dumps({"registry": reg, "watchlist": load_watchlist(),
                                                "custom": load_custom_agents(),
                                                "exposed": bool(getattr(self.server, "exposed", False)),
                                                "client_version": CLIENT_VERSION,
-                                               "update_pending": pending},
+                                               "update_pending": pending,
+                                               "update_state": ustate},
                                               ensure_ascii=False),
                               "application/json; charset=utf-8")
         if u.path == "/api/history":

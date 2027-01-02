@@ -17,7 +17,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-VERSION = "0.2.12"
+VERSION = "0.2.13"
 UPDATE_ENDPOINT = "https://byteclear.dev/api/v1/version"
 
 HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
@@ -284,19 +284,37 @@ def check_update(current):
     return None
 
 
+def _update_state_write(**kv):
+    """Best-effort update progress record; the board surfaces it via /api/meta."""
+    try:
+        p = os.path.join(DATA_DIR, "update-state.json")
+        with open(p, "w", encoding="utf-8") as f:
+            json.dump(dict(kv, at=datetime.now(timezone.utc).isoformat()), f)
+    except Exception:
+        pass
+
+
 def auto_update(current):
     """Startup self-update — never blocks the GUI. A quick version check (≤ ~13 s
     worst case, silent when offline) decides whether a newer build exists; the
     21 MB download then runs in a daemon thread while the live board opens.
     When the zip is verified the running exe is swapped in place (rename-then-
     copy, allowed while running on Windows); it applies on the NEXT launch and
-    the board shows an 'update ready' badge via /api/meta. Best-effort: any
-    failure just keeps the current binary."""
+    the board shows an 'update ready' badge via /api/meta. Progress and failures
+    are recorded to update-state.json so the board can show what happened."""
     if not FROZEN:
         return
     info = check_update(current)
     if not info:
+        # Distinguish "already latest" from "could not reach the update endpoint".
+        try:
+            raw = _fetch(UPDATE_ENDPOINT, 6, current)
+            remote = str((json.loads(raw.decode("utf-8")) or {}).get("version") or "")
+            _update_state_write(result="up-to-date", remote=remote)
+        except Exception as e:
+            _update_state_write(result="check failed", error=str(e)[:200])
         return
+    _update_state_write(result="downloading", version=info["version"])
 
     def work():
         import zipfile
@@ -307,7 +325,7 @@ def auto_update(current):
             os.makedirs(tmpd, exist_ok=True)
             zpath = os.path.join(tmpd, "byteclear-%s.zip" % info["version"])
             with open(zpath, "wb") as f:
-                f.write(_fetch(info["url"], 120, current))
+                f.write(_fetch(info["url"], 300, current))
             want = str(info.get("sha256") or "").lower()
             if want:
                 h = hashlib.sha256()
@@ -333,7 +351,10 @@ def auto_update(current):
                       encoding="utf-8") as f:
                 json.dump({"version": info["version"],
                            "at": datetime.now(timezone.utc).isoformat()}, f)
-        except Exception:
+            _update_state_write(result="ready", version=info["version"])
+        except Exception as e:
+            _update_state_write(result="failed", version=info["version"],
+                                error=str(e)[:200])
             if os.environ.get("BC_UPDATE_DEBUG"):
                 import traceback
                 traceback.print_exc()
