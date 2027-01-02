@@ -39,9 +39,9 @@ DEFAULT_PORT = 8765
 
 # Board UI version marker. Single source of truth is byteclear.py VERSION,
 # which overwrites this after import (bc_live.CLIENT_VERSION = VERSION).
-CLIENT_VERSION = "0.2.11"
+CLIENT_VERSION = "0.2.12"
 
-# ---- LAN auto-discovery + pair-code authorization (v0.2.11) ----
+# ---- LAN auto-discovery + pair-code authorization (v0.2.12) ----
 # The sensor answers UDP broadcast probes on DISCOVERY_PORT with its name, TCP
 # port and fingerprint only — never a secret. Access requires the sensor token,
 # which a viewer obtains by pairing: the sender shows a short pair code on its
@@ -2017,11 +2017,13 @@ function switchSensor(s) {
   since = 0; latestSeq = 0; rowsBuf.length = 0; feed.innerHTML =
     '<div class="empty">' + (s ? 'Connecting to sensor ' + esc(s.name) + '…' : 'Waiting for local agent activity…') + '</div>';
   frozen = false;
+  replaying = false; window.__replay = false;
+  document.getElementById('btn-live').style.display = 'none';
   const remote = !!s;
-  btnReplay.style.display = remote ? 'none' : '';
   document.getElementById('btn-csv').style.display = remote ? 'none' : '';
   document.getElementById('btn-json').style.display = remote ? 'none' : '';
   btnReplay6.style.display = 'none';
+  replayStatus.textContent = '';
   document.getElementById('sensor-hint').textContent = remote
     ? 'Read-only view pulled from the sensor — its raw ledger stays on that machine' : '';
   renderSensors();
@@ -2255,17 +2257,34 @@ const btnLive = document.getElementById('btn-live');
 const replayStatus = document.getElementById('replay-status');
 async function replayWindow(mins, label) {
   if (replaying) return;
-  let r = await fetch('/api/history?minutes=' + mins + '&limit=' + (mins > 30 ? 5000 : 600),
-                      {cache:'no-store'});
+  replayStatus.textContent = 'Loading history…';
+  const hdrs = {};
+  if (curSensor) hdrs['Authorization'] = 'Bearer ' + curSensor.token;
+  let r;
+  try {
+    r = await fetch((curSensor ? curSensor.url : '') +
+                    '/api/history?minutes=' + mins + '&limit=' + (mins > 30 ? 5000 : 600),
+                    {cache:'no-store', headers: hdrs});
+  } catch (e) {
+    replayStatus.textContent = 'Replay failed: cannot reach ' +
+      (curSensor ? esc(curSensor.name) : 'the local ledger') + ' — ' + esc(String(e.message || e));
+    return;
+  }
   if (r.status === 402) {
     const d = await r.json().catch(() => ({}));
     replayStatus.textContent = 'Windows beyond ' + (d.free_window_minutes || 30) +
       ' minutes are free during beta — email hello@byteclear.dev for a license key';
     return;
   }
-  const d = await r.json();
+  if (!r.ok) { replayStatus.textContent = 'Replay failed: HTTP ' + r.status; return; }
+  const d = await r.json().catch(() => null);
+  if (!d) { replayStatus.textContent = 'Replay failed: bad response'; return; }
   const evs = d.events || [];
-  if (!evs.length) { replayStatus.textContent = 'No events in that window'; return; }
+  if (!evs.length) {
+    replayStatus.textContent = 'No events in that window on ' +
+      (curSensor ? esc(curSensor.name) : 'this machine');
+    return;
+  }
   replaying = true; window.__replay = true; frozen = true;
   btnReplay.style.display = 'none'; btnReplay6.style.display = 'none';
   btnLive.style.display = '';

@@ -14,7 +14,7 @@
 | Backend | ✅ Worker `byteclear-api` live (landing page + /healthz on byteclear.dev and www custom domains); CF free tier + external Postgres (Neon/Supabase) |
 | Deploy | Local build + `wrangler login` + `wrangler deploy` (no CF Git build) |
 | Email | ✅ Zoho hosts hello@byteclear.dev (alias on the speedcite.com org; DNS all green, send/receive loop verified); admin at mailadmin.zoho.com |
-| Client | ✅ Ledger v0.2.11 installable EXE with one-click LAN sensor sharing (⇄ Share on LAN button + UDP auto-discovery + pair-code authorization proven via HMAC nonce, no CLI needed), `serve` daemon + local live activity board `http://127.0.0.1:8765` (PRIVATE BY DESIGN loopback Host/Origin guard, semantic activity layer, newest-first feed, amber warning rows, window geometry memory, one-click local `.webm` recording) + read-only local Chrome CDP attach; hash chain verified end-to-end |
+| Client | ✅ Ledger v0.2.12 installable EXE with one-click LAN sensor sharing (⇄ Share on LAN button + UDP auto-discovery + pair-code authorization proven via HMAC nonce, no CLI needed), `serve` daemon + local live activity board `http://127.0.0.1:8765` (PRIVATE BY DESIGN loopback Host/Origin guard, semantic activity layer, newest-first feed, amber warning rows, window geometry memory, one-click local `.webm` recording) + read-only local Chrome CDP attach; hash chain verified end-to-end |
 | Gate observability | ✅ Worker KV endpoint `GET/POST /api/v1/gate` (anonymous fingerprint + counts only, client `gate --share` explicit opt-in, raw fields rejected) |
 | Ops dashboard | ✅ `https://byteclear.dev/admin` (token-protected, D1 anonymous aggregates: visits/download conversion/four demand categories/sources + gate progress); token at `D:\X-Space\byteclear-账号\byteclear_admin_token.txt` |
 | Strategy | Five-point final v2 (including open-source inversion), see docs/01 |
@@ -35,9 +35,9 @@
 - ✅ Coding-agent discoverability: public repo root `llms.txt` + `AGENTS.md` + GitHub topics; PyPI `byteclear-sdk` v0.1.2 published
 - Remaining: real gate distribution and 12-week data review (engineering side is ready)
 
-## Download and install (Ledger v0.2.11, Windows x64)
+## Download and install (Ledger v0.2.12, Windows x64)
 
-- Package: `byteclear-ledger-0.2.11-win64.zip` — primary channel `https://byteclear.dev/download/v0.2.11` (`/download` is an alias) (Cloudflare edge direct from KV key `download-v0.2.11`; GitHub Release is a backup, some networks return 404 on `github.com/releases`)
+- Package: `byteclear-ledger-0.2.12-win64.zip` — primary channel `https://byteclear.dev/download/v0.2.12` (`/download` is an alias) (Cloudflare edge direct from KV key `download-v0.2.12`; GitHub Release is a backup, some networks return 404 on `github.com/releases`)
 - Extract and right-click `install.bat` → **Run as administrator** (admin-mode kernel event consumption, no driver signing), auto-registers `ByteClearLedger` logon `serve` daemon.
 - **Live board**: open `http://127.0.0.1:8765` in your browser (loopback only with Host/Origin guard, projectable for team discussions, incremental 1s refresh, zero LLM, no cloud).
 - **Browser layer**: `browser-connect --guide` shows local Chrome CDP read-only attach steps; `serve` auto-attaches Chrome instances with a debug port and appends to the local ledger.
